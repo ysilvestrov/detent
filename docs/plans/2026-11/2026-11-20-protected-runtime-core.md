@@ -88,6 +88,10 @@ parseProtectedAdmission(value: unknown): ProjectRegistration
 
 ### Task 4. Атомарний writer, відкликання та незавершені зміни
 
+На вході у callback під project lock writer фіксує сирі байти й валідований snapshot транзакції. `read()` повертає захисну копію цього стану. До кожного переходу, зокрема ідемпотентного, та перед rename повторно звіряються поточні байти з цим snapshot; зовнішня правка з тією самою revision означає conflict, а не прийняття нової бази. Після власного commit база транзакції оновлюється.
+
+- [ ] RED. Змінити валідний JSON на диску без збільшення revision після `read()` і перед мутацією або ідемпотентним повтором. Очікувати conflict, зберегти точні сторонні байти й попередній snapshot; зміна поверненого `read()` об'єкта не змінює базу writer.
+
 **Створити** `src/runtime/project-writer.ts`, `src/runtime/project-writer.test.ts`. **Споживає** lock та перевірку шляхів Task 1, `projectIdFor`, `scopeHashFor`, `parseProtectedRecord` і типи захищеного запису з `./project-record.js` Task 3. Тип `Capability` імпортувати з `../mcp/registration.js`. В інтеграційному тесті можна отримати pinned package через Task 2. **Надає**
 
 ```ts
