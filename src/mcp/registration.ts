@@ -145,7 +145,15 @@ export async function readAdmission(registrationPath: string, cwd: string, ident
   const sourcePath = resolve(registrationPath);
   const sourceStat = await lstat(sourcePath);
   if (sourceStat.isSymbolicLink() || !sourceStat.isFile() || sourceStat.nlink !== 1 || pathKey(await realpath(sourcePath)) !== pathKey(sourcePath)) throw new Error('registration source must be a canonical regular file without symlink or hard-link aliases');
-  const registration = parseRegistration(JSON.parse(await readFile(sourcePath, 'utf8') as string) as unknown);
+  const snapshot: unknown = JSON.parse(await readFile(sourcePath, 'utf8') as string);
+  let registration: ProjectRegistration;
+  if (object(snapshot) && snapshot.schemaVersion === 2) {
+    const { parseProtectedAdmission } = await import('../runtime/project-record.js');
+    remaining(options);
+    registration = parseProtectedAdmission(snapshot);
+  } else {
+    registration = parseRegistration(snapshot);
+  }
   if (!registration.enabled) throw new Error('registration is disabled');
   if (!VERSION.test(identity.version) || !HASH.test(identity.digest)) throw new Error('invalid runtime identity');
   const capability = registration.capabilities.find((item) => item.version === identity.version && item.digest === identity.digest);
