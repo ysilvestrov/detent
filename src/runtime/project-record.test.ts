@@ -47,6 +47,20 @@ describe('protected project scope hashing', () => {
     expect(scopeHashFor({ ...binding, mainRoot: binding.mainRoot.toUpperCase(), gitCommonDir: binding.gitCommonDir.toUpperCase(), gitExecutable: binding.gitExecutable.toUpperCase() }, { ...capability, reviewers: [{ ...capability.reviewers[0]!, executable: paths.reviewer.toUpperCase() }] }, { ...scope, nodeExecutable: scope.nodeExecutable.toUpperCase() })).toBe('e86c3b1ca636a194e0ca59bf842c25fc28d1fcd1d5ee5f84404a6a6a7dc9bf7b');
   });
 
+  test.skipIf(process.platform === 'win32')('accepts a parsed protected record as a typed POSIX binding', () => {
+    const parsed: ProtectedRecord = parseProtectedRecord(record());
+    const protectedBinding: ProjectBinding = parsed;
+    expect(scopeHashFor(binding, capability, scope)).toBe('d42719322aaf1f02abfb3d9af1c32ade4375c7679dd957686e895d8ca953ebb4');
+    expect(scopeHashFor(protectedBinding, capability, scope)).toBe('d42719322aaf1f02abfb3d9af1c32ade4375c7679dd957686e895d8ca953ebb4');
+  });
+
+  test.skipIf(process.platform !== 'win32')('accepts a parsed protected record as a typed Windows binding', () => {
+    const parsed: ProtectedRecord = parseProtectedRecord(record());
+    const protectedBinding: ProjectBinding = parsed;
+    expect(scopeHashFor(binding, capability, scope)).toBe('e86c3b1ca636a194e0ca59bf842c25fc28d1fcd1d5ee5f84404a6a6a7dc9bf7b');
+    expect(scopeHashFor(protectedBinding, capability, scope)).toBe('e86c3b1ca636a194e0ca59bf842c25fc28d1fcd1d5ee5f84404a6a6a7dc9bf7b');
+  });
+
   test('excludes Git executable from project identity and sorts hosts without mutating input', () => {
     expect(projectIdFor({ ...binding, gitExecutable: `${binding.gitExecutable}-other` })).toBe(projectIdFor(binding));
     expect(scopeHashFor(binding, capability, { ...scope, hosts: ['codex-cli', 'codex-desktop'] })).toBe(scopeHashFor(binding, capability, scope));

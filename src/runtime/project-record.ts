@@ -61,7 +61,8 @@ export function scopeHashFor(binding: ProjectBinding, capability: Capability, sc
   const checkedScope = parseScope(scope);
   // Reuse the v1 capability codec without filesystem access or a second schema.
   const checkedCapability = parseRegistration({
-    ...binding, schemaVersion: 1, projectId, revision: 1, enabled: true,
+    mainRoot: binding.mainRoot, gitCommonDir: binding.gitCommonDir, gitExecutable: binding.gitExecutable,
+    schemaVersion: 1, projectId, revision: 1, enabled: true,
     capabilities: [capability],
     worktrees: [{ root: binding.mainRoot, configPath: normalize(`${binding.mainRoot}/.codex/config.toml`), version: capability.version, digest: capability.digest, state: 'pending' }],
   }).capabilities[0]!;
