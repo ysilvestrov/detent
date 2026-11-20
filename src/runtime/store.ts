@@ -2,19 +2,29 @@ import { randomUUID } from 'node:crypto';
 import { closeSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { makeContract, parseRegistry, runtimeKey, sha256, validateContract, type RuntimeContract, type RuntimeRegistry, type RuntimeSnapshot } from './contract.js';
+import { protectedPath, withProtectedLock, type Locked } from './protected-lock.js';
 
 interface RuntimeLayout {
   registry: string;
-  lock: string;
   generationBase: string;
 }
 
 const PROJECT_LAYOUT: RuntimeLayout = {
   registry: '.detent/local/runtime.json',
-  lock: '.detent/install.lock',
   generationBase: '.detent/runtime',
 };
+const PROJECT_LOCK = '.detent/install.lock';
+const PROTECTED_LAYOUT: RuntimeLayout = { registry: 'packages/registry.json', generationBase: 'packages' };
 const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === 'ENOENT';
+type PathCheck = (rel: string) => string;
+// A missing protected root/ancestor is a guard failure, never corrupt package bytes.
+class ProtectedGuardError extends Error {}
+function protectedPaths(root: string): PathCheck {
+  return rel => {
+    try { return protectedPath(root, process.platform === 'win32' ? rel.replaceAll('\\', '/') : rel); }
+    catch (error) { throw new ProtectedGuardError(String(error), { cause: error }); }
+  };
+}
 
 // Resolve from the project root without following a linked ancestor or a hard-linked file.
 export function checkedPath(root: string, rel: string): string {
@@ -34,23 +44,26 @@ export function checkedPath(root: string, rel: string): string {
   return full;
 }
 
-function registry(root: string, layout: RuntimeLayout): RuntimeRegistry {
-  const path = checkedPath(root, layout.registry);
-  try { return parseRegistry(readFileSync(path, 'utf8')); }
+function registry(layout: RuntimeLayout, pathCheck: PathCheck): { state: RuntimeRegistry; bytes: Buffer | null } {
+  const path = pathCheck(layout.registry);
+  try {
+    const bytes = readFileSync(path);
+    return { state: parseRegistry(bytes.toString('utf8')), bytes };
+  }
   catch (error) {
-    if (missing(error)) return { schemaVersion: 1, entries: {} };
+    if (missing(error)) return { state: { schemaVersion: 1, entries: {} }, bytes: null };
     throw error;
   }
 }
 
-function checkCopy(root: string, rel: string, contract: RuntimeContract): string {
-  const path = checkedPath(root, rel);
+function checkCopy(pathCheck: PathCheck, rel: string, contract: RuntimeContract): string {
+  const path = pathCheck(rel);
   const seen: string[] = [];
   const walk = (prefix: string): void => {
-    const directory = checkedPath(root, join(rel, prefix));
+    const directory = pathCheck(join(rel, prefix));
     for (const name of readdirSync(directory).sort()) {
       const key = prefix ? `${prefix}/${name}` : name;
-      const file = checkedPath(root, join(rel, key));
+      const file = pathCheck(join(rel, key));
       const stat = lstatSync(file);
       if (stat.isDirectory()) walk(key);
       else if (stat.isFile()) {
@@ -65,14 +78,18 @@ function checkCopy(root: string, rel: string, contract: RuntimeContract): string
 }
 
 export function verifyRuntime(root: string, input: RuntimeContract): string | null {
-  return verifyRuntimeAtLayout(root, PROJECT_LAYOUT, input);
+  return verifyRuntimeAtLayout(PROJECT_LAYOUT, input, rel => checkedPath(root, rel));
 }
 
-function verifyRuntimeAtLayout(root: string, layout: RuntimeLayout, input: RuntimeContract): string | null {
+export function verifyProtectedRuntime(dataRoot: string, input: RuntimeContract): string | null {
+  return verifyRuntimeAtLayout(PROTECTED_LAYOUT, input, protectedPaths(dataRoot));
+}
+
+function verifyRuntimeAtLayout(layout: RuntimeLayout, input: RuntimeContract, pathCheck: PathCheck): string | null {
   const contract = validateContract(input);
-  const entry = registry(root, layout).entries[runtimeKey(contract)];
+  const entry = registry(layout, pathCheck).state.entries[runtimeKey(contract)];
   if (!entry) return null;
-  return checkCopy(root, `${layout.generationBase}/${runtimeKey(contract)}/${entry.generation}`, contract);
+  return checkCopy(pathCheck, `${layout.generationBase}/${runtimeKey(contract)}/${entry.generation}`, contract);
 }
 
 export interface RuntimeStore {
@@ -84,8 +101,81 @@ export function withRuntimeLock<T>(root: string, action: (store: RuntimeStore) =
   return withRuntimeLockAtLayout(root, PROJECT_LAYOUT, action);
 }
 
+export function withProtectedPackageLock<T>(dataRoot: string,
+  action: (store: RuntimeStore) => T | Promise<T>): Promise<Locked<T>> {
+  return withProtectedLock(dataRoot, { kind: 'packages' }, lease => action(
+    runtimeStore(PROTECTED_LAYOUT, protectedPaths(dataRoot), () => lease.assertOwned(), true),
+  ));
+}
+
+function runtimeStore(layout: RuntimeLayout, pathCheck: PathCheck, assertActive: () => void, protectedStore = false): RuntimeStore {
+  const mutationPath = (rel: string): string => {
+    if (protectedStore) assertActive();
+    return pathCheck(rel);
+  };
+  return {
+    publish(snapshot) {
+      assertActive();
+      const contract = validateContract(snapshot.contract);
+      if (makeContract(contract.version, snapshot.contents).digest !== contract.digest) throw new Error('runtime snapshot bytes differ from contract');
+      const { state, bytes: previous } = registry(layout, pathCheck);
+      const key = runtimeKey(contract);
+      const old = state.entries[key];
+      if (old) {
+        try {
+          checkCopy(pathCheck, `${layout.generationBase}/${key}/${old.generation}`, contract);
+          return { generation: old.generation, reused: true };
+        } catch (error) {
+          // Only package corruption is repairable in protected storage; guards and I/O fail closed.
+          if (protectedStore) {
+            if (error instanceof ProtectedGuardError
+              || (!missing(error) && !/^Error: runtime (hash mismatch|inventory mismatch)/.test(String(error)))) throw error;
+          } else if (/symbolic link|hard link|outside project/.test(String(error))) throw error;
+        }
+      }
+      const generation = randomUUID();
+      const rel = `${layout.generationBase}/${key}/${generation}`;
+      const directory = mutationPath(rel);
+      mkdirSync(directory, { recursive: true });
+      for (const [name, bytes] of Object.entries(snapshot.contents)) {
+        const fileRel = join(rel, name);
+        const target = mutationPath(fileRel);
+        mkdirSync(dirname(target), { recursive: true });
+        if (protectedStore) mutationPath(fileRel);
+        writeFileSync(target, bytes, { flag: 'wx' });
+      }
+      checkCopy(pathCheck, rel, contract);
+      state.entries[key] = { generation };
+      const destination = mutationPath(layout.registry);
+      mkdirSync(dirname(destination), { recursive: true });
+      const temporaryRel = `${layout.registry}.${randomUUID()}.tmp`;
+      const temporary = mutationPath(temporaryRel);
+      const next = JSON.stringify(state, null, 2) + '\n';
+      writeFileSync(temporary, next, { flag: 'wx' });
+      if (protectedStore) {
+        const source = mutationPath(temporaryRel);
+        const target = pathCheck(layout.registry);
+        if (sha256(readFileSync(source)) !== sha256(next)) throw new Error('protected registry temporary changed');
+        let current: Buffer | null;
+        try { current = readFileSync(target); }
+        catch (error) { if (!missing(error)) throw error; current = null; }
+        if ((previous === null) !== (current === null)
+          || (previous !== null && current !== null && sha256(previous) !== sha256(current))) {
+          throw new Error('protected runtime registry changed');
+        }
+        // Recheck the complete copy, lock and both rename paths at the publication boundary.
+        checkCopy(pathCheck, rel, contract);
+        mutationPath(temporaryRel);
+        pathCheck(layout.registry);
+        renameSync(source, target);
+      } else renameSync(temporary, destination);
+      return { generation, reused: false };
+    },
+  };
+}
+
 function withRuntimeLockAtLayout<T>(root: string, layout: RuntimeLayout, action: (store: RuntimeStore) => T): T {
-  const lock = checkedPath(root, layout.lock);
+  const lock = checkedPath(root, PROJECT_LOCK);
   mkdirSync(dirname(lock), { recursive: true });
   let fd: number;
   try { fd = openSync(lock, 'wx'); }
@@ -98,46 +188,13 @@ function withRuntimeLockAtLayout<T>(root: string, layout: RuntimeLayout, action:
   try {
     writeFileSync(fd, owner);
     closeSync(fd);
-    const store: RuntimeStore = {
-      publish(snapshot) {
-        if (!active) throw new Error('runtime store used after lock release');
-        const contract = validateContract(snapshot.contract);
-        if (makeContract(contract.version, snapshot.contents).digest !== contract.digest) throw new Error('runtime snapshot bytes differ from contract');
-        const state = registry(root, layout);
-        const key = runtimeKey(contract);
-        const old = state.entries[key];
-        if (old) {
-          try {
-            checkCopy(root, `${layout.generationBase}/${key}/${old.generation}`, contract);
-            return { generation: old.generation, reused: true };
-          } catch (error) {
-            // Repair corrupt bytes in a fresh directory, never write through a path alias.
-            if (/symbolic link|hard link|outside project/.test(String(error))) throw error;
-          }
-        }
-        const generation = randomUUID();
-        const rel = `${layout.generationBase}/${key}/${generation}`;
-        const directory = checkedPath(root, rel);
-        mkdirSync(directory, { recursive: true });
-        for (const [name, bytes] of Object.entries(snapshot.contents)) {
-          const target = checkedPath(root, join(rel, name));
-          mkdirSync(dirname(target), { recursive: true });
-          writeFileSync(target, bytes, { flag: 'wx' });
-        }
-        checkCopy(root, rel, contract);
-        state.entries[key] = { generation };
-        const destination = checkedPath(root, layout.registry);
-        mkdirSync(dirname(destination), { recursive: true });
-        const temporary = checkedPath(root, `${layout.registry}.${randomUUID()}.tmp`);
-        writeFileSync(temporary, JSON.stringify(state, null, 2) + '\n', { flag: 'wx' });
-        renameSync(temporary, destination);
-        return { generation, reused: false };
-      },
-    };
+    const store = runtimeStore(layout, rel => checkedPath(root, rel), () => {
+      if (!active) throw new Error('runtime store used after lock release');
+    });
     return action(store);
   } finally {
     active = false;
     // An altered lock is not ours to remove. Leave it for explicit recovery.
-    if (readFileSync(checkedPath(root, layout.lock), 'utf8') === owner) unlinkSync(lock);
+    if (readFileSync(checkedPath(root, PROJECT_LOCK), 'utf8') === owner) unlinkSync(lock);
   }
 }
