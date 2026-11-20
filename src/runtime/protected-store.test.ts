@@ -43,6 +43,22 @@ function afterRegistryTempWrite(base: string, change: (temporary: string) => voi
   }) as typeof fs.writeFileSync);
   syncBuiltinESMExports();
 }
+function duringPostTempCandidateRead(base: string, s: RuntimeSnapshot, change: (temporary: string) => void) {
+  afterRegistryTempWrite(base, temporary => {
+    const original = fs.readFileSync;
+    let pending = true;
+    vi.spyOn(fs, 'readFileSync').mockImplementation(((path: fs.PathOrFileDescriptor, ...args: unknown[]) => {
+      const bytes = Reflect.apply(original, fs, [path, ...args]);
+      if (pending && String(path).startsWith(join(base, 'packages', s.contract.version, s.contract.digest))
+        && String(path).endsWith(join('dist', 'cli.js'))) {
+        pending = false;
+        change(temporary);
+      }
+      return bytes;
+    }) as typeof fs.readFileSync);
+    syncBuiltinESMExports();
+  });
+}
 afterEach(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); });
 
 test('publishes the complete snapshot at its fixed canonical path and reuses its generation', async () => {
@@ -243,6 +259,70 @@ test('rejects a changed registry snapshot before replacing it', async () => {
   await expect(withProtectedPackageLock(base, store => store.publish(snapshot('2.0.0')))).rejects.toThrow(/registry.*changed/);
   expect(readFileSync(registryPath(base), 'utf8')).toBe(changed);
   expect(verifyProtectedRuntime(base, snapshot('2.0.0').contract)).toBe(null);
+});
+
+test('rechecks temporary bytes after the post-temp candidate inventory read', async () => {
+  const base = root();
+  const a = snapshot();
+  const b = snapshot('2.0.0');
+  await withProtectedPackageLock(base, store => store.publish(a));
+  const previous = readFileSync(registryPath(base));
+  duringPostTempCandidateRead(base, b, temporary => writeFileSync(temporary, '{"schemaVersion":1,"entries":{}}'));
+  await expect(withProtectedPackageLock(base, store => store.publish(b))).rejects.toThrow(/temporary changed/);
+  expect(readFileSync(registryPath(base))).toEqual(previous);
+  expect(verifyProtectedRuntime(base, b.contract)).toBe(null);
+  expect(tree(verifyProtectedRuntime(base, a.contract) as string)).toEqual(a.contents);
+});
+
+test('preserves intervening registry bytes changed during the post-temp candidate inventory read', async () => {
+  const base = root();
+  const a = snapshot();
+  const b = snapshot('2.0.0');
+  await withProtectedPackageLock(base, store => store.publish(a));
+  const intervening = `${readFileSync(registryPath(base), 'utf8')} `;
+  duringPostTempCandidateRead(base, b, () => writeFileSync(registryPath(base), intervening));
+  await expect(withProtectedPackageLock(base, store => store.publish(b))).rejects.toThrow(/registry changed/);
+  expect(readFileSync(registryPath(base), 'utf8')).toBe(intervening);
+  expect(verifyProtectedRuntime(base, b.contract)).toBe(null);
+  expect(tree(verifyProtectedRuntime(base, a.contract) as string)).toEqual(a.contents);
+});
+
+test.each([
+  { name: 'hardlink', error: /hard link/, install: (path: string, outside: string) => {
+    unlinkSync(path);
+    linkSync(outside, path);
+  } },
+  { name: 'canonical', error: /canonical/, install: (path: string, _outside: string) => {
+    const original = fs.realpathSync.native;
+    vi.spyOn(fs.realpathSync, 'native').mockImplementation(((candidate, ...args) => {
+      const actual = Reflect.apply(original, fs.realpathSync, [candidate, ...args]);
+      return candidate === path ? `${actual}.alias` : actual;
+    }) as typeof fs.realpathSync.native);
+  } },
+  { name: 'access', error: /fixture later access denied/, install: (path: string, _outside: string) => {
+    const original = fs.lstatSync;
+    vi.spyOn(fs, 'lstatSync').mockImplementation(((candidate, ...args) => {
+      if (candidate === path) throw Object.assign(new Error('fixture later access denied'), { code: 'EACCES' });
+      return Reflect.apply(original, fs, [candidate, ...args]);
+    }) as typeof fs.lstatSync);
+    syncBuiltinESMExports();
+  } },
+])('early corrupt bytes cannot hide a later $name guard failure in the registered generation', async ({ install, error }) => {
+  const base = root();
+  const s = snapshot();
+  await withProtectedPackageLock(base, store => store.publish(s));
+  const previous = verifyProtectedRuntime(base, s.contract) as string;
+  const beforeRegistry = readFileSync(registryPath(base));
+  const generations = readdirSync(join(previous, '..'));
+  const outside = join(root(), 'data.json');
+  writeFileSync(outside, 'outside');
+  writeFileSync(join(previous, 'dist/cli.js'), 'early corruption');
+  install(join(previous, 'dist/nested/data.json'), outside);
+  await expect(withProtectedPackageLock(base, store => store.publish(s))).rejects.toThrow(error);
+  expect(readFileSync(registryPath(base))).toEqual(beforeRegistry);
+  expect(readFileSync(outside, 'utf8')).toBe('outside');
+  expect(readdirSync(join(previous, '..'))).toEqual(generations);
+  expect(readFileSync(join(previous, 'dist/cli.js'), 'utf8')).toBe('early corruption');
 });
 
 test('rejects ownership loss before publishing the registry', async () => {

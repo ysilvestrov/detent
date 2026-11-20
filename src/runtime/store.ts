@@ -56,23 +56,34 @@ function registry(layout: RuntimeLayout, pathCheck: PathCheck): { state: Runtime
   }
 }
 
-function checkCopy(pathCheck: PathCheck, rel: string, contract: RuntimeContract): string {
+function checkCopy(pathCheck: PathCheck, rel: string, contract: RuntimeContract, inspectBeforeRepair = false): string {
   const path = pathCheck(rel);
   const seen: string[] = [];
+  let corruption: Error | null = null;
+  const damaged = (error: Error): void => {
+    if (!inspectBeforeRepair) throw error;
+    corruption ??= error;
+  };
   const walk = (prefix: string): void => {
     const directory = pathCheck(join(rel, prefix));
     for (const name of readdirSync(directory).sort()) {
       const key = prefix ? `${prefix}/${name}` : name;
       const file = pathCheck(join(rel, key));
-      const stat = lstatSync(file);
-      if (stat.isDirectory()) walk(key);
-      else if (stat.isFile()) {
-        if (sha256(readFileSync(file)) !== contract.files[key]) throw new Error(`runtime hash mismatch: ${key}; reinstall to repair`);
-        seen.push(key);
-      } else throw new Error(`unsupported runtime file: ${key}`);
+      try {
+        const stat = lstatSync(file);
+        if (stat.isDirectory()) walk(key);
+        else if (stat.isFile()) {
+          if (sha256(readFileSync(file)) !== contract.files[key]) damaged(new Error(`runtime hash mismatch: ${key}; reinstall to repair`));
+          seen.push(key);
+        } else throw new Error(`unsupported runtime file: ${key}`);
+      } catch (error) {
+        if (!missing(error)) throw error;
+        damaged(error as Error);
+      }
     }
   };
   walk('');
+  if (corruption) throw corruption;
   if (JSON.stringify(seen.sort()) !== JSON.stringify(Object.keys(contract.files).sort())) throw new Error('runtime inventory mismatch; reinstall to repair');
   return path;
 }
@@ -123,7 +134,7 @@ function runtimeStore(layout: RuntimeLayout, pathCheck: PathCheck, assertActive:
       const old = state.entries[key];
       if (old) {
         try {
-          checkCopy(pathCheck, `${layout.generationBase}/${key}/${old.generation}`, contract);
+          checkCopy(pathCheck, `${layout.generationBase}/${key}/${old.generation}`, contract, protectedStore);
           return { generation: old.generation, reused: true };
         } catch (error) {
           // Only package corruption is repairable in protected storage; guards and I/O fail closed.
@@ -153,6 +164,8 @@ function runtimeStore(layout: RuntimeLayout, pathCheck: PathCheck, assertActive:
       const next = JSON.stringify(state, null, 2) + '\n';
       writeFileSync(temporary, next, { flag: 'wx' });
       if (protectedStore) {
+        // Finish the full inventory scan before the final registry byte comparisons.
+        checkCopy(pathCheck, rel, contract);
         const source = mutationPath(temporaryRel);
         const target = pathCheck(layout.registry);
         if (sha256(readFileSync(source)) !== sha256(next)) throw new Error('protected registry temporary changed');
@@ -163,8 +176,7 @@ function runtimeStore(layout: RuntimeLayout, pathCheck: PathCheck, assertActive:
           || (previous !== null && current !== null && sha256(previous) !== sha256(current))) {
           throw new Error('protected runtime registry changed');
         }
-        // Recheck the complete copy, lock and both rename paths at the publication boundary.
-        checkCopy(pathCheck, rel, contract);
+        // Recheck the lock and both rename paths at the publication boundary.
         mutationPath(temporaryRel);
         pathCheck(layout.registry);
         renameSync(source, target);
