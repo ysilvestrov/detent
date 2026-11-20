@@ -10,7 +10,8 @@ interface Owner { pid: number; token: string; state: 'held' | 'abandoned' }
 interface Snapshot { owner: Owner; bytes: string }
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === 'ENOENT';
-const repair = () => new Error('invalid protected lock; verified repair required');
+class RepairRequired extends Error {}
+const repair = () => new RepairRequired('invalid protected lock; verified repair required');
 
 // Callers supply the native canonical root. Do not silently bless an alias supplied by a caller.
 export function protectedPath(dataRoot: string, relativePath: string): string {
@@ -49,23 +50,41 @@ function directories(root: string, rel: string): void {
 
 function snapshot(root: string, rel: string): Snapshot | null {
   const directory = protectedPath(root, rel);
+  let identity: ReturnType<typeof lstatSync>;
   try {
-    if (!lstatSync(directory).isDirectory()) throw repair();
+    identity = lstatSync(directory);
+    if (!identity.isDirectory()) throw repair();
   } catch (error) { if (missing(error)) return null; throw error; }
-  const names = readdirSync(protectedPath(root, rel));
-  if (names.length !== 1 || names[0] !== 'owner.json') throw repair();
-  const file = protectedPath(root, `${rel}/owner.json`);
-  if (!lstatSync(file).isFile()) throw repair();
-  const bytes = readFileSync(file, 'utf8');
-  let value: unknown;
-  try { value = JSON.parse(bytes); } catch { throw repair(); }
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) throw repair();
-  const record = value as Record<string, unknown>;
-  if (Object.keys(record).sort().join(',') !== 'pid,state,token'
-    || !Number.isSafeInteger(record.pid) || (record.pid as number) <= 0
-    || typeof record.token !== 'string' || !UUID.test(record.token)
-    || (record.state !== 'held' && record.state !== 'abandoned')) throw repair();
-  return { owner: record as unknown as Owner, bytes };
+  const unchanged = (): boolean => {
+    try {
+      const current = lstatSync(protectedPath(root, rel));
+      return current.dev === identity.dev && current.ino === identity.ino;
+    } catch (error) { if (missing(error)) return false; throw error; }
+  };
+  try {
+    const names = readdirSync(protectedPath(root, rel));
+    if (names.length !== 1 || names[0] !== 'owner.json') throw repair();
+    const file = protectedPath(root, `${rel}/owner.json`);
+    if (!lstatSync(file).isFile()) throw repair();
+    const bytes = readFileSync(file, 'utf8');
+    let value: unknown;
+    try { value = JSON.parse(bytes); } catch { throw repair(); }
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) throw repair();
+    const record = value as Record<string, unknown>;
+    if (Object.keys(record).sort().join(',') !== 'pid,state,token'
+      || !Number.isSafeInteger(record.pid) || (record.pid as number) <= 0
+      || typeof record.token !== 'string' || !UUID.test(record.token)
+      || (record.state !== 'held' && record.state !== 'abandoned')) throw repair();
+    return unchanged() ? { owner: record as unknown as Owner, bytes } : null;
+  } catch (error) {
+    // Release moves the whole slot before removing its owner. A partial observation
+    // belongs to the retired identity; inspect the new published identity on retry.
+    if (missing(error) || error instanceof RepairRequired) {
+      if (!unchanged()) return null;
+      if (missing(error)) throw repair();
+    }
+    throw error;
+  }
 }
 
 function same(actual: Snapshot | null, expected: string): boolean {
@@ -128,9 +147,12 @@ export async function withProtectedLock<T>(dataRoot: string, target: LockTarget,
   const base = target.kind === 'packages' ? 'locks/packages' : `locks/projects/${target.projectId}`;
   directories(dataRoot, dirname(base).replaceAll('\\', '/'));
   let rel = base;
+  const abandoned = new Set<string>();
   while (performance.now() < deadline) {
     const current = snapshot(dataRoot, rel);
     if (current?.owner.state === 'abandoned') {
+      if (abandoned.has(rel)) throw repair();
+      abandoned.add(rel);
       rel = `${base}.after-${current.owner.token}`;
       continue;
     }
@@ -153,9 +175,11 @@ export async function withProtectedLock<T>(dataRoot: string, target: LockTarget,
           assertOwner(dataRoot, staging, bytes);
           try { renameSync(protectedPath(dataRoot, staging), destination); claimed = true; }
           catch (error) {
+            const code = (error as NodeJS.ErrnoException).code;
+            // Definite collisions remain contention even if the winning writer already released.
             // Windows reports EPERM/EACCES for a nonempty destination; prove contention before retrying.
-            if (!['EEXIST', 'ENOTEMPTY', 'EPERM', 'EACCES'].includes((error as NodeJS.ErrnoException).code ?? '')
-              || snapshot(dataRoot, rel) === null) throw error;
+            if (code !== 'EEXIST' && code !== 'ENOTEMPTY'
+              && (!['EPERM', 'EACCES'].includes(code ?? '') || snapshot(dataRoot, rel) === null)) throw error;
           }
         }
       } finally { if (!claimed) removeOwned(dataRoot, staging, bytes); }
@@ -168,6 +192,7 @@ export async function withProtectedLock<T>(dataRoot: string, target: LockTarget,
         try {
           if (performance.now() >= deadline) return { status: 'busy' };
           lease.assertOwned();
+          if (performance.now() >= deadline) return { status: 'busy' };
           return { status: 'ok', value: await action(lease) };
         } finally { active = false; release(dataRoot, rel, bytes); }
       }
