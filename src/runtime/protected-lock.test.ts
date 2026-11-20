@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { protectedPath, withProtectedLock, type Locked, type WriterLease } from './protected-lock.js';
 
 const root = () => realpathSync.native(mkdtempSync(join(tmpdir(), 'detent-protected-lock-')));
@@ -27,8 +29,125 @@ function deferred<T>() {
   const promise = new Promise<T>(done => { resolve = done; });
   return { promise, resolve };
 }
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); });
 afterEach(() => vi.useRealTimers());
+
+// These wrappers execute the real filesystem calls and force a single handoff boundary.
+function afterSlotEnumeration(base: string, change: () => void) {
+  const original = fs.readdirSync;
+  let pending = true;
+  vi.spyOn(fs, 'readdirSync').mockImplementation(((path, ...args) => {
+    const names = Reflect.apply(original, fs, [path, ...args]);
+    if (pending && path === join(base, 'locks/packages')) { pending = false; change(); }
+    return names;
+  }) as typeof fs.readdirSync);
+  syncBuiltinESMExports();
+}
+function retireFixtureSlot(base: string) {
+  const retired = join(base, 'retired');
+  fs.renameSync(join(base, 'locks/packages'), retired);
+  fs.unlinkSync(join(retired, 'owner.json'));
+  fs.rmdirSync(retired);
+}
+function collideAfterTurnover(base: string, code: string) {
+  const original = fs.renameSync;
+  let pending = true;
+  vi.spyOn(fs, 'renameSync').mockImplementation((source, destination) => {
+    if (pending && destination === join(base, 'locks/packages')) {
+      pending = false;
+      putOwner(base, owner());
+      retireFixtureSlot(base);
+      throw Object.assign(new Error('claim collision'), { code });
+    }
+    original(source, destination);
+  });
+  syncBuiltinESMExports();
+}
+
+test('retries a released slot disappearing after enumeration before its owner read', async () => {
+  const base = root();
+  putOwner(base, owner());
+  afterSlotEnumeration(base, () => { retireFixtureSlot(base); });
+  expect(await withProtectedLock(base, packages, () => 'handoff')).toEqual({ status: 'ok', value: 'handoff' });
+  expect(readdirSync(join(base, 'locks'))).toEqual([]);
+});
+
+test('reconciles a replacement slot identity and preserves its held owner', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'performance'] });
+  const base = root();
+  putOwner(base, owner());
+  afterSlotEnumeration(base, () => {
+    retireFixtureSlot(base);
+    putOwner(base, owner(process.pid, 'held', token2));
+  });
+  const entered: string[] = [];
+  const result = withProtectedLock(base, packages, () => { entered.push('entered'); });
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(await result).toEqual({ status: 'busy' });
+  expect(entered).toEqual([]);
+  expect(readFileSync(ownerPath(base), 'utf8')).toBe(owner(process.pid, 'held', token2));
+});
+
+test('rejects a stable empty replacement after reconciling a retired slot', async () => {
+  const base = root();
+  putOwner(base, owner());
+  afterSlotEnumeration(base, () => {
+    retireFixtureSlot(base);
+    mkdirSync(join(base, 'locks/packages'));
+  });
+  await expect(withProtectedLock(base, packages, () => 'unreachable')).rejects.toThrow(/repair/);
+  expect(readdirSync(join(base, 'locks/packages'))).toEqual([]);
+});
+
+test('propagates a snapshot access failure instead of treating it as a released slot', async () => {
+  const base = root();
+  putOwner(base, owner());
+  afterSlotEnumeration(base, () => { throw Object.assign(new Error('snapshot access denied'), { code: 'EACCES' }); });
+  await expect(withProtectedLock(base, packages, () => 'unreachable')).rejects.toThrow('snapshot access denied');
+  expect(readFileSync(ownerPath(base), 'utf8')).toBe(owner());
+});
+
+test.each(['EEXIST', 'ENOTEMPTY'])('retries definite %s after a competing claim and release finish', async code => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'performance'] });
+  const base = root();
+  collideAfterTurnover(base, code);
+  const result = withProtectedLock(base, packages, () => 'after turnover')
+    .then(value => ({ value }), error => ({ error: (error as Error).message }));
+  await vi.advanceTimersByTimeAsync(50);
+  expect(await result).toEqual({ value: { status: 'ok', value: 'after turnover' } });
+  expect(readdirSync(join(base, 'locks'))).toEqual([]);
+});
+
+test.each(['EPERM', 'EACCES'])('preserves ambiguous %s when contention cannot be proven', async code => {
+  const base = root();
+  collideAfterTurnover(base, code);
+  await expect(withProtectedLock(base, packages, () => 'unreachable')).rejects.toThrow('claim collision');
+  expect(readdirSync(join(base, 'locks'))).toEqual([]);
+});
+
+test('skips the callback when final ownership validation reaches the deadline', async () => {
+  const base = root();
+  let now = 0;
+  vi.spyOn(performance, 'now').mockImplementation(() => now);
+  afterSlotEnumeration(base, () => { now = 5000; });
+  const entered: string[] = [];
+  expect(await withProtectedLock(base, packages, () => { entered.push('entered'); })).toEqual({ status: 'busy' });
+  expect(entered).toEqual([]);
+  expect(readdirSync(join(base, 'locks'))).toEqual([]);
+});
+
+test('requires repair for a cyclic abandoned successor chain while retaining all records', async () => {
+  const base = root();
+  putOwner(base, owner(process.pid, 'abandoned'));
+  putOwner(base, owner(process.pid, 'abandoned', token2), `packages.after-${token}`);
+  putOwner(base, owner(process.pid, 'abandoned'), `packages.after-${token2}`);
+  let now = 0;
+  vi.spyOn(performance, 'now').mockImplementation(() => { now += 1000; return now; });
+  await expect(withProtectedLock(base, packages, () => 'unreachable')).rejects.toThrow(/repair/);
+  expect(readFileSync(ownerPath(base), 'utf8')).toBe(owner(process.pid, 'abandoned'));
+  expect(readFileSync(join(base, `locks/packages.after-${token}/owner.json`), 'utf8')).toBe(owner(process.pid, 'abandoned', token2));
+  expect(readFileSync(join(base, `locks/packages.after-${token2}/owner.json`), 'utf8')).toBe(owner(process.pid, 'abandoned'));
+});
 
 test('holds an awaited callback beyond the exact monotonic acquisition deadline', async () => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'performance'] });

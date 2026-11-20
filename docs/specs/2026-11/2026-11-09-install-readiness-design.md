@@ -203,6 +203,7 @@ Codex документує read-only .codex у вбудованому :workspace
 | Скіли встановлено | filesInstalled, manifest | Точні файли, target і rendered blocks | Потребує product tests |
 | Виконується pinned package | runtimeVerified | Захищений install path, інвентар і config identity | П-8 для spike, product acceptance обов'язкова |
 | Захищені config і код | native boundary evidence | Write-handle позитивного контролю дозволено, config/installed-code EPERM, незмінні хеші | П-9 для поточного native host, інші surfaces потребують перевірки |
+| Власник writer lock завершився | `owner.json`, стан `abandoned` | Local PID перевірено з результатом ESRCH, той самий owner/token повторно звірено перед атомарною зміною; збережений факт не перевіряє вже повторно виданий PID | Цільові unit/process tests; захист фактичних шляхів лишається умовою product install |
 | Дозвіл налаштовано | permissionSetupComplete | Свіжий native effective config, binding enabled, host contract | П-8 CLI/ручний Desktop |
 | Користувач погодив scope | protected registration | Інтерактивний user або trusted native write approval, hash лише для цілісності | У spike чатова згода й host-approved записи, product installer channel ще не перевірений |
 | Згода працює між сесіями/worktrees | liveReviewVerified | Окремі completed tool calls і user prompt observation | П-8 CLI + Desktop |
