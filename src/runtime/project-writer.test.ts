@@ -1,0 +1,453 @@
+import { afterEach, describe, expect, test, vi } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import { linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { gitEnvironment, readAdmission, type Capability } from '../mcp/registration.js';
+import { projectIdFor, type ProjectBinding, type ProtectedRecord, type Scope } from './project-record.js';
+import { projectRegistrationPath, withProjectWriter, type ProjectWriter } from './project-writer.js';
+
+// Faults wrap real I/O; the writer has no testing hooks and all writes stay in owned fixtures.
+const faults = vi.hoisted(() => ({
+  afterTemporary: undefined as undefined | ((path: string) => void),
+  afterRegistrationRead: undefined as undefined | { path: string; action: () => void },
+  failRename: false,
+}));
+vi.mock('node:fs', async importOriginal => {
+  const fs = await importOriginal<typeof import('node:fs')>();
+  return { ...fs,
+    readFileSync: (...args: Parameters<typeof fs.readFileSync>) => {
+      const bytes = fs.readFileSync(...args);
+      if (String(args[0]) === faults.afterRegistrationRead?.path) {
+        const action = faults.afterRegistrationRead.action;
+        faults.afterRegistrationRead = undefined;
+        action();
+      }
+      return bytes;
+    },
+    writeFileSync: (...args: Parameters<typeof fs.writeFileSync>) => {
+      fs.writeFileSync(...args);
+      const path = String(args[0]);
+      if (/registration\.[^.]+\.tmp$/.test(path) && faults.afterTemporary) {
+        const action = faults.afterTemporary;
+        faults.afterTemporary = undefined;
+        action(path);
+      }
+    },
+    renameSync: (...args: Parameters<typeof fs.renameSync>) => {
+      if (faults.failRename && /registration\.[^.]+\.tmp$/.test(String(args[0]))) throw new Error('fixture rename failure');
+      fs.renameSync(...args);
+    },
+  };
+});
+afterEach(() => { faults.afterTemporary = undefined; faults.afterRegistrationRead = undefined; faults.failRename = false; });
+
+const pin = { version: '1.2.3', digest: 'a'.repeat(64) };
+function fixture() {
+  const base = realpathSync.native(mkdtempSync(join(tmpdir(), 'detent-project-writer-')));
+  const mainRoot = join(base, 'main');
+  const linked = join(base, 'linked');
+  const dataRoot = join(base, 'data');
+  mkdirSync(mainRoot); mkdirSync(linked); mkdirSync(dataRoot); mkdirSync(join(mainRoot, '.git'));
+  const gitExecutable = join(base, 'owned-inert-git.exe');
+  const reviewer = join(base, 'owned-inert-reviewer.exe');
+  writeFileSync(gitExecutable, 'owned inert executable fixture; never executed');
+  writeFileSync(reviewer, 'owned inert reviewer fixture; never executed');
+  const binding: ProjectBinding = { mainRoot, gitCommonDir: join(mainRoot, '.git'), gitExecutable };
+  const capability: Capability = { ...pin, reviewers: [{ id: 'claude', executable: reviewer, model: 'test-model' }] };
+  const scope: Scope = { hosts: ['codex-cli'], nodeExecutable: realpathSync.native(process.execPath) };
+  return { base, mainRoot, linked, dataRoot, binding, capability, scope, path: projectRegistrationPath(dataRoot, binding) };
+}
+type Fixture = ReturnType<typeof fixture>;
+async function transact(f: Fixture, action: (writer: ProjectWriter) => unknown | Promise<unknown>) {
+  const result = await withProjectWriter(f.dataRoot, f.binding, action);
+  expect(result.status).toBe('ok');
+}
+async function active(f: Fixture) {
+  await transact(f, w => { w.prepare(null, f.mainRoot, f.capability, f.scope, 'interactive-user'); w.activate(1, f.mainRoot); });
+}
+
+describe('project writer transitions', () => {
+  test('publishes linked-first pending inventory then activates only that checkout', async () => {
+    const f = fixture();
+    await transact(f, w => {
+      expect(w.read()).toBeNull();
+      expect(() => w.prepare(null, f.linked, f.capability, f.scope)).toThrow(/consent/i);
+      const pending = w.prepare(null, f.linked, f.capability, f.scope, 'interactive-user');
+      expect(pending.revision).toBe(1);
+      expect(pending.worktrees).toEqual([
+        { root: f.mainRoot, configPath: join(f.mainRoot, '.codex', 'config.toml'), ...pin, state: 'pending' },
+        { root: f.linked, configPath: join(f.linked, '.codex', 'config.toml'), ...pin, state: 'pending' },
+      ]);
+      const enabled = w.activate(1, f.linked);
+      expect(enabled.revision).toBe(2);
+      expect(enabled.worktrees.map(t => t.state)).toEqual(['pending', 'active']);
+      expect(w.read()).toEqual(enabled);
+    });
+  });
+
+  test('protects all returned objects and input references from changing the transaction', async () => {
+    const f = fixture();
+    await transact(f, w => {
+      const pending = w.prepare(null, f.mainRoot, f.capability, f.scope, 'interactive-user');
+      pending.worktrees[0]!.state = 'active'; pending.scopes[0]!.hosts.push('codex-desktop');
+      const first = w.read()!;
+      first.capabilities[0]!.reviewers[0]!.model = 'mutated';
+      f.scope.hosts.push('codex-desktop'); f.capability.reviewers[0]!.model = 'input-mutated';
+      expect(w.read()!.worktrees[0]!.state).toBe('pending');
+      expect(w.read()!.scopes[0]!.hosts).toEqual(['codex-cli']);
+      expect(w.read()!.capabilities[0]!.reviewers[0]!.model).toBe('test-model');
+      expect(w.activate(1, f.mainRoot).revision).toBe(2);
+    });
+  });
+
+  test('does not advance identical pending prepare, active activate, or disabled revoke; rejects stale repeats', async () => {
+    const f = fixture();
+    await transact(f, w => {
+      const pending = w.prepare(null, f.mainRoot, f.capability, f.scope, 'interactive-user');
+      expect(w.prepare(1, f.mainRoot, f.capability, f.scope)).toEqual(pending);
+      expect(() => w.prepare(null, f.mainRoot, f.capability, f.scope)).toThrow(/conflict.*revision/i);
+      const activated = w.activate(1, f.mainRoot);
+      expect(w.activate(2, f.mainRoot)).toEqual(activated);
+      expect(() => w.activate(1, f.mainRoot)).toThrow(/conflict.*revision/i);
+      const revoked = w.revoke(2);
+      expect(w.revoke(3)).toEqual(revoked);
+      expect(() => w.revoke(2)).toThrow(/conflict.*revision/i);
+      const cleaned = w.cleaned(3, f.mainRoot);
+      expect(cleaned.revision).toBe(4);
+      expect(w.revoke(4)).toEqual(cleaned);
+      expect(cleaned.revokedAt).toBe(3);
+      expect(w.cleaned(4, f.mainRoot)).toEqual(cleaned);
+      expect(() => w.cleaned(3, f.mainRoot)).toThrow(/conflict.*revision/i);
+    });
+  });
+
+  test('marks active setup pending before config changes and preserves other runtime pins', async () => {
+    const f = fixture();
+    const other = { ...f.capability, version: '2.0.0', digest: 'b'.repeat(64) };
+    await active(f);
+    await transact(f, w => {
+      w.prepare(2, f.linked, f.capability, f.scope); w.activate(3, f.linked);
+      w.prepare(4, f.mainRoot, other, f.scope, 'native-host-approval'); w.activate(5, f.mainRoot);
+      const repeat = w.prepare(6, f.mainRoot, other, f.scope);
+      expect(repeat.revision).toBe(7);
+      expect(repeat.worktrees.map(t => [t.version, t.state])).toEqual([['2.0.0', 'pending'], ['1.2.3', 'active']]);
+      expect(repeat.capabilities.map(c => c.version)).toEqual(['1.2.3', '2.0.0']);
+      expect(repeat.scopes.map(s => s.source)).toEqual(['interactive-user', 'native-host-approval']);
+    });
+  });
+
+  test('requires fresh consent for capability or scope changes and invalidates all matching pins', async () => {
+    const f = fixture();
+    await active(f);
+    await transact(f, w => {
+      w.prepare(2, f.linked, f.capability, f.scope); w.activate(3, f.linked);
+      const changed = { ...f.capability, reviewers: [{ ...f.capability.reviewers[0]!, model: 'changed' }] };
+      expect(() => w.prepare(4, f.mainRoot, changed, f.scope)).toThrow(/conflict.*scope|consent/i);
+      const next = w.prepare(4, f.mainRoot, changed, f.scope, 'native-host-approval');
+      expect(next.worktrees.map(t => t.state)).toEqual(['pending', 'pending']);
+      expect(next.scopes[0]!.source).toBe('native-host-approval');
+      expect(next.capabilities[0]!.reviewers[0]!.model).toBe('changed');
+      w.activate(5, f.mainRoot);
+      const nodeChanged = { ...f.scope, nodeExecutable: join(f.base, 'new-node.exe') };
+      expect(() => w.prepare(6, f.mainRoot, changed, nodeChanged)).toThrow(/consent|scope/i);
+      const changedNode = w.prepare(6, f.mainRoot, changed, nodeChanged, 'interactive-user');
+      expect(changedNode.scopes[0]!.nodeExecutable).toBe(nodeChanged.nodeExecutable);
+      expect(changedNode.scopes[0]!.source).toBe('interactive-user');
+      expect(changedNode.worktrees.map(t => t.state)).toEqual(['pending', 'pending']);
+    });
+  });
+
+  test('revokes offline inventory atomically and cannot resurrect it through another checkout', async () => {
+    const f = fixture();
+    await active(f);
+    await transact(f, w => {
+      w.prepare(2, f.linked, f.capability, f.scope); w.activate(3, f.linked);
+      renameSync(f.linked, join(f.base, 'owned-offline-linked'));
+      const revoked = w.revoke(4);
+      expect(revoked).toMatchObject({ revision: 5, enabled: false, revokedAt: 5, scopes: [], cleanupPending: [f.mainRoot, f.linked] });
+      expect(revoked.worktrees.map(t => t.state)).toEqual(['pending', 'pending']);
+    });
+    await transact(f, w => {
+      expect(w.read()!.cleanupPending).toEqual([f.mainRoot, f.linked]);
+      w.cleaned(5, f.mainRoot);
+      expect(() => w.prepare(6, f.mainRoot, f.capability, f.scope)).toThrow(/consent/i);
+      w.prepare(6, f.mainRoot, f.capability, f.scope, 'native-host-approval');
+      const reenabled = w.activate(7, f.mainRoot);
+      expect(reenabled).toMatchObject({ enabled: true, revokedAt: 5, cleanupPending: [f.linked] });
+      expect(reenabled.worktrees.map(t => t.state)).toEqual(['active', 'pending']);
+      expect(() => w.activate(4, f.linked)).toThrow(/conflict.*revision/i);
+      expect(reenabled.worktrees.map(t => t.root)).toEqual([f.mainRoot, f.linked]);
+    });
+  });
+
+  test('changes Git only after explicit revoke and new consent, retaining old pending pins and cleanup', async () => {
+    const f = fixture();
+    const other = { ...f.capability, version: '2.0.0', digest: 'b'.repeat(64) };
+    await active(f);
+    await transact(f, w => { w.prepare(2, f.linked, other, f.scope, 'interactive-user'); w.activate(3, f.linked); });
+    const oldGit = f.binding.gitExecutable;
+    const newGit = join(f.base, 'owned-inert-git-moved.exe');
+    renameSync(oldGit, newGit); // This is the owned inert fixture, never the system Git executable.
+    f.binding = { ...f.binding, gitExecutable: newGit };
+    expect(projectRegistrationPath(f.dataRoot, f.binding)).toBe(f.path);
+    await transact(f, w => {
+      expect(w.read()!.gitExecutable).toBe(oldGit);
+      const before = readFileSync(f.path);
+      expect(() => w.prepare(4, f.mainRoot, f.capability, f.scope, 'interactive-user')).toThrow(/conflict.*Git/i);
+      expect(() => w.activate(4, f.mainRoot)).toThrow(/conflict.*Git/i);
+      expect(readFileSync(f.path)).toEqual(before);
+      const revoked = w.revoke(4);
+      expect(revoked.gitExecutable).toBe(oldGit);
+      expect(revoked.scopes).toEqual([]);
+      expect(() => w.prepare(5, f.mainRoot, f.capability, f.scope)).toThrow(/consent/i);
+      const prepared = w.prepare(5, f.mainRoot, f.capability, f.scope, 'native-host-approval');
+      expect(prepared.gitExecutable).toBe(newGit);
+      expect(prepared.scopes.map(s => [s.version, s.digest])).toEqual([['1.2.3', 'a'.repeat(64)]]);
+      const activated = w.activate(6, f.mainRoot);
+      expect(activated.cleanupPending).toEqual([f.linked]);
+      expect(activated.revokedAt).toBe(5);
+      expect(activated.worktrees.map(t => [t.version, t.state])).toEqual([['1.2.3', 'active'], ['2.0.0', 'pending']]);
+      expect(() => w.activate(7, f.linked)).toThrow(/scope/i);
+    });
+  });
+});
+
+describe('transaction pinning and safe publication', () => {
+  test.each(['prepare', 'activate', 'revoke', 'cleaned'] as const)('rejects same-revision foreign bytes before %s including unchanged results', async operation => {
+    const f = fixture();
+    await active(f);
+    await transact(f, w => {
+      const original = w.read()!;
+      const foreign = Buffer.from(`${JSON.stringify(original, null, 2)}\n`);
+      writeFileSync(f.path, foreign);
+      const calls = {
+        prepare: () => w.prepare(2, f.mainRoot, f.capability, f.scope),
+        activate: () => w.activate(2, f.mainRoot),
+        revoke: () => w.revoke(2),
+        cleaned: () => w.cleaned(2, f.mainRoot),
+      };
+      expect(calls[operation]).toThrow(/conflict.*bytes|conflict.*hash/i);
+      expect(readFileSync(f.path)).toEqual(foreign);
+      expect(original.revision).toBe(2);
+    });
+  });
+
+  test('pins bytes on callback entry before the first read', async () => {
+    const f = fixture();
+    await active(f);
+    await transact(f, w => {
+      const foreign = `${readFileSync(f.path, 'utf8')}\n`;
+      writeFileSync(f.path, foreign);
+      expect(() => w.revoke(2)).toThrow(/conflict.*bytes|conflict.*hash/i);
+      expect(readFileSync(f.path, 'utf8')).toBe(foreign);
+    });
+  });
+
+  test('checks bytes before identical pending prepare and disabled revoke', async () => {
+    const f = fixture();
+    await transact(f, w => w.prepare(null, f.mainRoot, f.capability, f.scope, 'interactive-user'));
+    await transact(f, w => {
+      const foreign = `${readFileSync(f.path, 'utf8')}\n`;
+      writeFileSync(f.path, foreign);
+      expect(() => w.prepare(1, f.mainRoot, f.capability, f.scope)).toThrow(/conflict.*bytes/i);
+      expect(readFileSync(f.path, 'utf8')).toBe(foreign);
+    });
+    await transact(f, w => w.revoke(1));
+    await transact(f, w => {
+      const foreign = `${readFileSync(f.path, 'utf8')}\n`;
+      writeFileSync(f.path, foreign);
+      expect(() => w.revoke(2)).toThrow(/conflict.*bytes/i);
+      expect(readFileSync(f.path, 'utf8')).toBe(foreign);
+    });
+  });
+
+  test('does not adopt a foreign file created after an absent callback entry', async () => {
+    const f = fixture();
+    await transact(f, w => {
+      mkdirSync(dirname(f.path), { recursive: true });
+      writeFileSync(f.path, 'foreign bytes');
+      expect(() => w.prepare(null, f.mainRoot, f.capability, f.scope, 'interactive-user')).toThrow(/conflict.*bytes/i);
+      expect(readFileSync(f.path, 'utf8')).toBe('foreign bytes');
+    });
+  });
+
+  test('detects a foreign record published after temporary write without rolling it back', async () => {
+    const f = fixture();
+    await active(f);
+    await transact(f, w => {
+      const foreign = `${readFileSync(f.path, 'utf8')}\n`;
+      faults.afterTemporary = () => writeFileSync(f.path, foreign);
+      expect(() => w.revoke(2)).toThrow(/conflict.*bytes|conflict.*hash/i);
+      expect(readFileSync(f.path, 'utf8')).toBe(foreign);
+    });
+  });
+
+  test('refuses modified temporary bytes and leaves the active registration intact', async () => {
+    const f = fixture();
+    await active(f);
+    const before = readFileSync(f.path);
+    await transact(f, w => {
+      faults.afterTemporary = path => writeFileSync(path, 'foreign temporary');
+      expect(() => w.revoke(2)).toThrow(/temporary|bytes|hash/i);
+      expect(readFileSync(f.path)).toEqual(before);
+    });
+  });
+
+  test('rechecks staged bytes after the final previous-record observation', async () => {
+    const f = fixture();
+    await active(f);
+    const before = readFileSync(f.path);
+    await transact(f, w => {
+      faults.afterTemporary = temporary => {
+        faults.afterRegistrationRead = { path: f.path, action: () => writeFileSync(temporary, 'late foreign temporary') };
+      };
+      expect(() => w.revoke(2)).toThrow(/temporary.*bytes/i);
+      expect(readFileSync(f.path)).toEqual(before);
+    });
+  });
+
+  test('refuses a late destination hard link and preserves the exact old bytes', async () => {
+    const f = fixture();
+    await active(f);
+    const before = readFileSync(f.path);
+    await transact(f, w => {
+      faults.afterTemporary = () => linkSync(f.path, join(f.base, 'owned-late-registration-link'));
+      expect(() => w.revoke(2)).toThrow(/hard link/i);
+      expect(readFileSync(f.path)).toEqual(before);
+    });
+  });
+
+  test('refuses a late directory-to-file ancestor substitution without changing either record', async () => {
+    const f = fixture();
+    await active(f);
+    const before = readFileSync(f.path);
+    const moved = join(f.base, 'owned-moved-project');
+    await transact(f, w => {
+      faults.afterTemporary = () => {
+        renameSync(dirname(f.path), moved);
+        writeFileSync(dirname(f.path), 'foreign replacement');
+      };
+      expect(() => w.revoke(2)).toThrow(/symbolic|unsafe|canonical/i);
+      expect(readFileSync(join(moved, 'registration.json'))).toEqual(before);
+      expect(readFileSync(dirname(f.path), 'utf8')).toBe('foreign replacement');
+    });
+  });
+
+  test('refuses a lost lease after staging without replacing registration or the new owner', async () => {
+    const f = fixture();
+    await active(f);
+    const before = readFileSync(f.path);
+    const ownerPath = join(f.dataRoot, 'locks', 'projects', projectIdFor(f.binding), 'owner.json');
+    let foreign = '';
+    await expect(withProjectWriter(f.dataRoot, f.binding, w => {
+      faults.afterTemporary = () => {
+        const owner = JSON.parse(readFileSync(ownerPath, 'utf8')) as { pid: number; token: string; state: string };
+        foreign = JSON.stringify({ ...owner, token: '11111111-1111-4111-8111-111111111111' });
+        writeFileSync(ownerPath, foreign);
+      };
+      expect(() => w.revoke(2)).toThrow(/ownership changed/i);
+      expect(readFileSync(f.path)).toEqual(before);
+    })).rejects.toThrow(/ownership changed/i);
+    expect(readFileSync(ownerPath, 'utf8')).toBe(foreign);
+  });
+
+  test('leaves an unchanged active snapshot when atomic replacement fails', async () => {
+    const f = fixture();
+    await active(f);
+    const before = readFileSync(f.path);
+    await transact(f, w => {
+      faults.failRename = true;
+      expect(() => w.revoke(2)).toThrow(/fixture rename failure/);
+      expect(readFileSync(f.path)).toEqual(before);
+      faults.failRename = false;
+      expect(w.read()!.revision).toBe(2);
+      expect(w.revoke(2).revision).toBe(3);
+    });
+  });
+
+  test.each([
+    ['v1', '{"schemaVersion":1}', /unsupported.*schema/i],
+    ['corrupt JSON', '{', /invalid.*JSON/i],
+  ] as const)('does not overwrite %s', async (_label, bytes, message) => {
+    const f = fixture();
+    mkdirSync(dirname(f.path), { recursive: true }); writeFileSync(f.path, bytes);
+    await expect(withProjectWriter(f.dataRoot, f.binding, w => w.revoke(1))).rejects.toThrow(message);
+    expect(readFileSync(f.path, 'utf8')).toBe(bytes);
+  });
+
+  test('rejects directory registration and hard-linked registration at entry', async () => {
+    const directory = fixture();
+    mkdirSync(directory.path, { recursive: true });
+    await expect(withProjectWriter(directory.dataRoot, directory.binding, w => w.read())).rejects.toThrow(/unsafe|regular|file/i);
+    const f = fixture();
+    await active(f);
+    linkSync(f.path, join(f.base, 'owned-registration-link'));
+    await expect(withProjectWriter(f.dataRoot, f.binding, w => w.read())).rejects.toThrow(/hard link/i);
+  });
+
+  test('rejects overflow before writing and permits unchanged operations at the maximum revision', async () => {
+    const f = fixture();
+    await active(f);
+    const max = JSON.parse(readFileSync(f.path, 'utf8')) as ProtectedRecord;
+    max.revision = Number.MAX_SAFE_INTEGER;
+    writeFileSync(f.path, JSON.stringify(max));
+    const before = readFileSync(f.path);
+    await transact(f, w => {
+      expect(w.activate(Number.MAX_SAFE_INTEGER, f.mainRoot)).toEqual(max);
+      expect(() => w.revoke(Number.MAX_SAFE_INTEGER)).toThrow(/revision.*overflow/i);
+      expect(readFileSync(f.path)).toEqual(before);
+    });
+  });
+
+  test('closes saved writers with their lease and rejects malformed expected revisions', async () => {
+    const f = fixture();
+    let saved!: ProjectWriter;
+    await transact(f, w => {
+      saved = w;
+      expect(() => w.prepare(Number.NaN, f.mainRoot, f.capability, f.scope, 'interactive-user')).toThrow(/revision/i);
+      expect(w.read()).toBeNull();
+    });
+    expect(() => saved.read()).toThrow(/lease|closed/i);
+    expect(() => saved.prepare(null, f.mainRoot, f.capability, f.scope, 'interactive-user')).toThrow(/lease|closed/i);
+  });
+
+  test('uses one project lock across Git paths and package versions', async () => {
+    const f = fixture();
+    await active(f);
+    const result = await withProjectWriter(f.dataRoot, f.binding, async w => {
+      const moved = { ...f.binding, gitExecutable: join(f.base, 'other-owned-git.exe') };
+      expect(await withProjectWriter(f.dataRoot, moved, () => { throw new Error('competing callback must not run'); })).toEqual({ status: 'busy' });
+      expect(w.read()!.revision).toBe(2);
+    });
+    expect(result.status).toBe('ok');
+  }, 10_000);
+});
+
+describe('real admission across publication and revoke', () => {
+  test('leaves crash pending denied, admits active under writer lock, then denies accessible checkout after offline revoke', async () => {
+    const f = fixture();
+    // Resolve and run the actual installed Git only in this fixture; it is never moved.
+    const gitExecutable = realpathSync.native(resolve(execFileSync('git', ['--exec-path'], { encoding: 'utf8', windowsHide: true, env: gitEnvironment() }).trim(), process.platform === 'win32' ? 'git.exe' : 'git'));
+    const run = (args: string[]) => execFileSync(gitExecutable, args, { cwd: f.mainRoot, windowsHide: true, env: gitEnvironment() });
+    run(['init', '-q', '-b', 'main']);
+    run(['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-qm', 'fixture']);
+    const realLinked = join(f.base, 'git-linked');
+    run(['worktree', 'add', '-q', '-b', 'linked-fixture', realLinked]);
+    f.binding = { ...f.binding, gitExecutable };
+    await transact(f, w => w.prepare(null, realLinked, f.capability, f.scope, 'interactive-user'));
+    mkdirSync(join(realLinked, '.codex')); writeFileSync(join(realLinked, '.codex', 'config.toml'), '# inert fixture config only\n');
+    await expect(readAdmission(f.path, realLinked, pin)).rejects.toThrow(/active/i);
+    await transact(f, async w => {
+      w.activate(1, realLinked);
+      expect((await readAdmission(f.path, realLinked, pin)).root).toBe(realLinked);
+      w.prepare(2, f.mainRoot, f.capability, f.scope); w.activate(2, f.mainRoot);
+      expect((await readAdmission(f.path, f.mainRoot, pin)).registration.revision).toBe(3);
+      renameSync(realLinked, join(f.base, 'owned-offline-real-linked'));
+      const revoked = w.revoke(3);
+      expect(revoked.cleanupPending).toEqual([f.mainRoot, realLinked]);
+      await expect(readAdmission(f.path, f.mainRoot, pin)).rejects.toThrow(/disabled/i);
+    });
+    expect(readdirSync(dirname(f.path))).toEqual(['registration.json']);
+  });
+});
