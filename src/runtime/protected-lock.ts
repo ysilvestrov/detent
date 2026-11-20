@@ -8,6 +8,8 @@ export type Locked<T> = { status: 'ok'; value: T } | { status: 'busy' };
 export interface WriterLease { assertOwned(): void }
 interface Owner { pid: number; token: string; state: 'held' | 'abandoned' }
 interface Snapshot { owner: Owner; bytes: string }
+const RETRY = Symbol('changed protected lock identity');
+type Observation = Snapshot | null | typeof RETRY;
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === 'ENOENT';
 class RepairRequired extends Error {}
@@ -48,7 +50,7 @@ function directories(root: string, rel: string): void {
   }
 }
 
-function snapshot(root: string, rel: string): Snapshot | null {
+function snapshot(root: string, rel: string): Observation {
   const directory = protectedPath(root, rel);
   let identity: ReturnType<typeof lstatSync>;
   try {
@@ -75,20 +77,20 @@ function snapshot(root: string, rel: string): Snapshot | null {
       || !Number.isSafeInteger(record.pid) || (record.pid as number) <= 0
       || typeof record.token !== 'string' || !UUID.test(record.token)
       || (record.state !== 'held' && record.state !== 'abandoned')) throw repair();
-    return unchanged() ? { owner: record as unknown as Owner, bytes } : null;
+    return unchanged() ? { owner: record as unknown as Owner, bytes } : RETRY;
   } catch (error) {
     // Release moves the whole slot before removing its owner. A partial observation
     // belongs to the retired identity; inspect the new published identity on retry.
     if (missing(error) || error instanceof RepairRequired) {
-      if (!unchanged()) return null;
+      if (!unchanged()) return RETRY;
       if (missing(error)) throw repair();
     }
     throw error;
   }
 }
 
-function same(actual: Snapshot | null, expected: string): boolean {
-  return actual !== null && sha256(actual.bytes) === sha256(expected);
+function same(actual: Observation, expected: string): boolean {
+  return actual !== null && actual !== RETRY && sha256(actual.bytes) === sha256(expected);
 }
 function assertOwner(root: string, rel: string, bytes: string): void {
   if (!same(snapshot(root, rel), bytes)) throw new Error('protected lock ownership changed');
@@ -150,6 +152,11 @@ export async function withProtectedLock<T>(dataRoot: string, target: LockTarget,
   const abandoned = new Set<string>();
   while (performance.now() < deadline) {
     const current = snapshot(dataRoot, rel);
+    if (current === RETRY) {
+      const remaining = deadline - performance.now();
+      if (remaining > 0) await new Promise<void>(done => setTimeout(done, Math.min(50, remaining)));
+      continue;
+    }
     if (current?.owner.state === 'abandoned') {
       if (abandoned.has(rel)) throw repair();
       abandoned.add(rel);
@@ -178,8 +185,11 @@ export async function withProtectedLock<T>(dataRoot: string, target: LockTarget,
             const code = (error as NodeJS.ErrnoException).code;
             // Definite collisions remain contention even if the winning writer already released.
             // Windows reports EPERM/EACCES for a nonempty destination; prove contention before retrying.
-            if (code !== 'EEXIST' && code !== 'ENOTEMPTY'
-              && (!['EPERM', 'EACCES'].includes(code ?? '') || snapshot(dataRoot, rel) === null)) throw error;
+            if (code !== 'EEXIST' && code !== 'ENOTEMPTY') {
+              if (!['EPERM', 'EACCES'].includes(code ?? '')) throw error;
+              const contender = snapshot(dataRoot, rel);
+              if (contender === null || contender === RETRY) throw error;
+            }
           }
         }
       } finally { if (!claimed) removeOwned(dataRoot, staging, bytes); }
