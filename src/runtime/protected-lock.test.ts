@@ -63,6 +63,54 @@ function collideAfterTurnover(base: string, code: string) {
   });
   syncBuiltinESMExports();
 }
+function occupyAfterStagingWrite(base: string) {
+  const original = fs.writeFileSync;
+  let pending = true;
+  vi.spyOn(fs, 'writeFileSync').mockImplementation(((path, ...args) => {
+    Reflect.apply(original, fs, [path, ...args]);
+    if (pending && String(path).includes('.claim-')) {
+      pending = false;
+      putOwner(base, owner());
+    }
+  }) as typeof fs.writeFileSync);
+  syncBuiltinESMExports();
+}
+function observePublications(base: string): string[] {
+  const original = fs.renameSync;
+  const attempts: string[] = [];
+  vi.spyOn(fs, 'renameSync').mockImplementation((source, destination) => {
+    if (destination === join(base, 'locks/packages')) attempts.push(String(source));
+    original(source, destination);
+  });
+  syncBuiltinESMExports();
+  return attempts;
+}
+
+test.each([
+  { kind: 'empty', replace: (base: string) => mkdirSync(join(base, 'locks/packages')),
+    members: [], expected: { error: 'invalid protected lock; verified repair required' } },
+  { kind: 'held', replace: (base: string) => putOwner(base, owner(process.pid, 'held', token2)),
+    members: ['owner.json'], expected: { value: { status: 'busy' } } },
+])('restarts after an identity change to a persistent $kind slot at the last pre-claim scan', async ({ replace, members, expected }) => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'performance'] });
+  const base = root();
+  occupyAfterStagingWrite(base);
+  afterSlotEnumeration(base, () => {
+    fs.renameSync(join(base, 'locks/packages'), join(base, 'previous-slot'));
+    replace(base);
+  });
+  const publications = observePublications(base);
+  const entered: string[] = [];
+  const result = withProtectedLock(base, packages, () => { entered.push('entered'); })
+    .then(value => ({ value }), error => ({ error: (error as Error).message }));
+  await vi.advanceTimersByTimeAsync(5000);
+  const observed = await result;
+  expect(publications).toEqual([]);
+  expect(observed).toEqual(expected);
+  expect(entered).toEqual([]);
+  expect(readFileSync(join(base, 'previous-slot/owner.json'), 'utf8')).toBe(owner());
+  expect(readdirSync(join(base, 'locks/packages'))).toEqual(members);
+});
 
 test('retries a released slot disappearing after enumeration before its owner read', async () => {
   const base = root();
