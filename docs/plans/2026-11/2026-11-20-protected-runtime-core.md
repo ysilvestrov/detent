@@ -63,7 +63,7 @@ verifyProtectedRuntime(dataRoot: string, contract: RuntimeContract): string | nu
 
 ### Task 3. Формат проєктного запису і читання admission
 
-**Створити** `src/runtime/project-record.ts`, `src/runtime/project-record.test.ts`. **Змінити** `src/mcp/registration.ts`. Щоб уникнути циклу імпорту, перенести наявні типи реєстрації й чистий `parseRegistration` у `src/mcp/registration-codec.ts`, реекспортувати їх зі старого модуля. **Споживає** типи/codec v1, `sha256`; **надає**
+**Створити** `src/runtime/project-record.ts`, `src/runtime/project-record.test.ts`. **Змінити** `readAdmission` у `src/mcp/registration.ts`. Новий модуль імпортує типи v1 і наявний `parseRegistration` з `../mcp/registration.js`, а `sha256` із contract. Codec та його exports лишаються на чинному місці. **Надає** з `src/runtime/project-record.ts`
 
 ```ts
 type CodexHost = 'codex-cli' | 'codex-desktop';
@@ -77,17 +77,18 @@ type ProtectedRecord = Omit<ProjectRegistration, 'schemaVersion'> & {
 projectIdFor(binding: ProjectBinding): string
 scopeHashFor(binding: ProjectBinding, capability: Capability, scope: Scope): string
 parseProtectedRecord(value: unknown): ProtectedRecord
+parseProtectedAdmission(value: unknown): ProjectRegistration
 ```
 
 - [ ] RED. `npm test -- src/runtime/project-record.test.ts src/mcp/registration.test.ts`. Зафіксувати literal hash із незалежно заданого канонічного JSON fixture. Зміна host, Node, Git, repo, моделі, reviewer path чи version/digest змінює hash. Дублікати, зайві поля, невідомий host/source, hash mismatch, відсутній scope активного checkout, некоректний cutoff або cleanup root відхиляються. Реальна тимчасова Git fixture проходить через `readAdmission` із v2 та точним pin. V1 читається як раніше.
 - [ ] GREEN. `projectIdFor`, `scopeHashFor` і `parseProtectedRecord` — чисті функції. Вони перевіряють абсолютний шлях і його нормалізоване написання та кодують регістр за платформою; жодних filesystem lookup, realpath або Git-процесів. Канонічне написання на вході є обов’язком викликача: інсталятор встановлює його через native realpath до початкового grant, а admission окремо перевіряє Git identity для поточного запиту. Збережений offline шлях проходить ту саму перевірку написання. ProjectId — sha256 UTF-8 JSON-масиву `[mainRoot,gitCommonDir]`, lower-case на win32; executable виключено з ключа lock. Hash scope — sha256 JSON-масиву `["detent-cross-review-scope-v1",projectId,gitExecutable,nodeExecutable,version,digest,hosts,reviewers]`. Paths кодувати тим самим правилом platform case, hosts сортувати, reviewer кодувати як відсортовані за id трійки `[id,executable,model ?? null]`. Визначення scope v1 фіксує один tool cross_review/approve, eligibility main+перевірені worktrees, committed spec/code й авторизовану reviewer CLI. Зміна прав потребує нової версії цього визначення. SHA описує scope; hash конкретного proposal з file diff належить harness.
 - [ ] Повторно використати точну v1-перевірку admission-полів через явну проєкцію, перевіривши точні верхні ключі v2 до проєкції. Для v2 projectId відповідає binding, scope унікальний за version/digest, посилається на capability, hash збігається з перерахованим. Дозволено відсутній scope лише для capability без active checkout. Offline inventory проходить структурну перевірку без доступу до відсутніх каталогів. Cleanup roots унікальні й належать inventory, `revokedAt` — null або ціла revision у [1, revision]. Disabled v2 має тільки pending checkout й порожні scopes. Джерело фіксує подію уже перевіреного зовнішнього каналу.
-- [ ] У `readAdmission` прочитати один JSON snapshot, для schema 2 строго валідувати й передати його admission-поля чинним перевіркам, для schema 1 зберегти наявний шлях. Старі pinned MCP, що розуміють лише v1, відхилять v2. Product setup допускає до спільного v2 запису тільки сумісні runtime; старі ручні v1 bindings не перезаписувати і не імпортувати як згоду. Оновлення такого setup потребує явного нового погодження в harness.
+- [ ] У `readAdmission` прочитати один JSON snapshot. Лише для schema 2 виконати `await import('../runtime/project-record.js')` із цим фіксованим літералом відносно встановленого модуля. Модуль reader уже ініціалізований на момент виклику, тому його codec доступний новому модулю без циклу статичної ініціалізації. Після await перевірити `remaining(options)`; помилка імпорту, deadline або невалідна schema припиняють admission. `parseProtectedRecord` і `parseProtectedAdmission` використовують одну повну перевірку v2; перший повертає весь запис для writer, другий повертає лише вже перевірену явну v1-проєкцію для чинних Git-перевірок. Для v1 використовувати наявний `parseRegistration` без завантаження нового модуля. Старі pinned MCP, що розуміють лише v1, відхилять v2. Product setup допускає до спільного v2 запису тільки сумісні runtime; старі ручні v1 bindings не перезаписувати і не імпортувати як згоду. Оновлення такого setup потребує явного нового погодження в harness.
 - [ ] Запустити обидві suites та gate. Коміт `feat: validate protected project scope and admission records`.
 
 ### Task 4. Атомарний writer, відкликання та незавершені зміни
 
-**Створити** `src/runtime/project-writer.ts`, `src/runtime/project-writer.test.ts`. **Споживає** Task 1, 3; в інтеграційному тесті можна отримати pinned package через Task 2. **Надає**
+**Створити** `src/runtime/project-writer.ts`, `src/runtime/project-writer.test.ts`. **Споживає** lock та перевірку шляхів Task 1, `projectIdFor`, `scopeHashFor`, `parseProtectedRecord` і типи захищеного запису з `./project-record.js` Task 3. Тип `Capability` імпортувати з `../mcp/registration.js`. В інтеграційному тесті можна отримати pinned package через Task 2. **Надає**
 
 ```ts
 projectRegistrationPath(dataRoot: string, binding: ProjectBinding): string
