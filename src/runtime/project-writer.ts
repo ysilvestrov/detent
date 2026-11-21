@@ -112,9 +112,9 @@ function writerFor(dataRoot: string, binding: ProjectBinding, lease: WriterLease
       const source = protectedPath(dataRoot, temporary);
       const destination = protectedPath(dataRoot, relative);
       expectedRevision(expected);
-      lease.assertOwned();
       const finalStaged = bytesAt(dataRoot, temporary);
       if (finalStaged === null || sha256(finalStaged) !== sha256(bytes)) conflict('temporary bytes changed');
+      lease.assertOwned();
       renameSync(source, destination);
       baseline = bytes;
       snapshot = validated;
