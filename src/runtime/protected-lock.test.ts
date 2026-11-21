@@ -399,17 +399,38 @@ function child(file: string, base: string, mode: string) {
   children.push(process);
   const queue: FixtureMessage[] = [];
   let pending: { resolve: (value: FixtureMessage) => void; reject: (error: Error) => void } | undefined;
+  let terminal: Error | undefined;
+  const ended = (error: Error): void => {
+    terminal ??= error;
+    const waiting = pending;
+    pending = undefined;
+    waiting?.reject(terminal);
+  };
   process.on('message', message => {
     if (pending) { const waiting = pending; pending = undefined; waiting.resolve(message as FixtureMessage); }
     else queue.push(message as FixtureMessage);
   });
-  process.on('exit', (code, signal) => pending?.reject(new Error(`fixture exited before message: ${code}/${signal}`)));
+  process.on('error', ended);
+  process.on('exit', (code, signal) => ended(new Error(`fixture exited before message: ${code}/${signal}`)));
   messages.set(process, () => {
     if (queue.length) return Promise.resolve(queue.shift()!);
+    if (terminal) return Promise.reject(terminal);
     return new Promise((resolve, reject) => { pending = { resolve, reject }; });
   });
   return process;
 }
+
+test('drains buffered child messages and then delivers its retained exit error to a late reader', async () => {
+  const base = root();
+  const file = join(base, 'buffered-child.cjs');
+  writeFileSync(file, "process.send({ event: 'buffered' }, () => process.disconnect());");
+  const exited = child(file, base, 'buffered');
+  await once(exited, 'close');
+  expect(await nextMessage(exited)).toEqual({ event: 'buffered' });
+  const lateRead = nextMessage(exited);
+  const nextTurn = new Promise<string>(resolve => setImmediate(() => resolve('still waiting')));
+  await expect(Promise.race([lateRead, nextTurn])).rejects.toThrow(/fixture exited before message/i);
+});
 
 test('recovers a killed owner with two real competing processes and no callback overlap', async () => {
   const file = fixture();

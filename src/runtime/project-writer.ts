@@ -19,7 +19,6 @@ export function projectRegistrationPath(dataRoot: string, binding: ProjectBindin
 }
 
 const missing = (error: unknown): boolean => (error as NodeJS.ErrnoException).code === 'ENOENT';
-const pathKey = (path: string): string => process.platform === 'win32' ? path.toLowerCase() : path;
 const samePin = (left: RuntimeIdentity, right: RuntimeIdentity): boolean => left.version === right.version && left.digest === right.digest;
 const copy = <T>(value: T): T => structuredClone(value);
 const conflict = (reason: string): never => { throw new Error(`project writer conflict: ${reason}`); };
@@ -68,8 +67,7 @@ function writerFor(dataRoot: string, binding: ProjectBinding, lease: WriterLease
   let baseline = bytesAt(dataRoot, relative);
   let snapshot = baseline === null ? null : decode(baseline);
   if (snapshot !== null && (snapshot.projectId !== projectId
-    || pathKey(snapshot.mainRoot) !== pathKey(binding.mainRoot)
-    || pathKey(snapshot.gitCommonDir) !== pathKey(binding.gitCommonDir))) conflict('binding identity');
+    || snapshot.mainRoot !== binding.mainRoot || snapshot.gitCommonDir !== binding.gitCommonDir)) conflict('binding identity');
 
   function unchanged(): void {
     lease.assertOwned();
@@ -86,8 +84,10 @@ function writerFor(dataRoot: string, binding: ProjectBinding, lease: WriterLease
     if (snapshot === null) return conflict('registration is absent');
     return copy(snapshot);
   }
-  function sameGit(record: ProtectedRecord): boolean {
-    return pathKey(record.gitExecutable) === pathKey(binding.gitExecutable);
+  function changedBinding(record: ProtectedRecord): string | undefined {
+    if (record.gitExecutable !== binding.gitExecutable) return 'Git executable';
+    if (record.gitCommonIdentity.dev !== binding.gitCommonIdentity.dev
+      || record.gitCommonIdentity.ino !== binding.gitCommonIdentity.ino) return 'Git common directory metadata identity';
   }
   function publish(expected: number | null, proposal: ProtectedRecord): ProtectedRecord {
     expectedRevision(expected);
@@ -141,18 +141,21 @@ function writerFor(dataRoot: string, binding: ProjectBinding, lease: WriterLease
       if (snapshot === null) {
         if (freshConsent === undefined) throw new Error('fresh consent required for new registration');
         next = {
-          ...binding, schemaVersion: 2, projectId, revision: 1, enabled: true,
+          mainRoot: binding.mainRoot, gitCommonDir: binding.gitCommonDir, gitCommonIdentity: binding.gitCommonIdentity,
+          gitExecutable: binding.gitExecutable, schemaVersion: 2, projectId, revision: 1, enabled: true,
           capabilities: [], worktrees: [], scopes: [], cleanupPending: [], revokedAt: null,
         };
       } else {
         next = existing();
-        if (!sameGit(next)) {
-          if (next.enabled) conflict('Git executable binding changed');
+        const changed = changedBinding(next);
+        if (changed !== undefined) {
+          if (next.enabled) conflict(`${changed} binding changed`);
           if (next.revokedAt === null || next.scopes.length !== 0 || next.worktrees.some(tree => tree.state !== 'pending')) {
-            conflict('Git relocation requires explicit revoke');
+            conflict(`${changed} change requires explicit revoke`);
           }
-          if (freshConsent === undefined) throw new Error('fresh consent required after Git relocation');
+          if (freshConsent === undefined) throw new Error(`fresh consent required after ${changed} change`);
           next.gitExecutable = binding.gitExecutable;
+          next.gitCommonIdentity = binding.gitCommonIdentity;
         }
       }
       const previousScope = next.scopes.find(item => samePin(item, capability));
@@ -163,12 +166,15 @@ function writerFor(dataRoot: string, binding: ProjectBinding, lease: WriterLease
       else next.capabilities[capabilityIndex] = copy(capability);
       if (!reusable) {
         next.scopes = next.scopes.filter(item => !samePin(item, capability));
-        next.scopes.push({ version: capability.version, digest: capability.digest, ...copy(scope), scopeHash, source: freshConsent! });
+        next.scopes.push({
+          version: capability.version, digest: capability.digest, hosts: [...scope.hosts],
+          nodeExecutable: scope.nodeExecutable, scopeHash, source: freshConsent!,
+        });
         for (const tree of next.worktrees) if (samePin(tree, capability)) tree.state = 'pending';
       }
       next.enabled = true;
       const pending = (path: string): void => {
-        const tree = next.worktrees.find(item => pathKey(item.root) === pathKey(path));
+        const tree = next.worktrees.find(item => item.root === path);
         if (tree) { tree.version = capability.version; tree.digest = capability.digest; tree.state = 'pending'; }
         else next.worktrees.push({ root: path, configPath: join(path, '.codex', 'config.toml'), version: capability.version, digest: capability.digest, state: 'pending' });
       };
@@ -179,13 +185,14 @@ function writerFor(dataRoot: string, binding: ProjectBinding, lease: WriterLease
     activate(expected, root) {
       expectedRevision(expected);
       const next = existing();
-      if (!sameGit(next)) conflict('Git executable binding changed');
+      const changed = changedBinding(next);
+      if (changed !== undefined) conflict(`${changed} binding changed`);
       if (!next.enabled) conflict('registration disabled; scope revoked');
-      const tree = next.worktrees.find(item => pathKey(item.root) === pathKey(root));
+      const tree = next.worktrees.find(item => item.root === root);
       if (!tree) return conflict('worktree outside inventory');
       if (!next.scopes.some(item => samePin(item, tree))) conflict('worktree has no current scope');
       tree.state = 'active';
-      next.cleanupPending = next.cleanupPending.filter(path => pathKey(path) !== pathKey(tree.root));
+      next.cleanupPending = next.cleanupPending.filter(path => path !== tree.root);
       return publish(expected, next);
     },
     revoke(expected) {
@@ -204,8 +211,8 @@ function writerFor(dataRoot: string, binding: ProjectBinding, lease: WriterLease
     cleaned(expected, root) {
       expectedRevision(expected);
       const next = existing();
-      if (!next.worktrees.some(tree => pathKey(tree.root) === pathKey(root))) conflict('cleanup root outside inventory');
-      next.cleanupPending = next.cleanupPending.filter(path => pathKey(path) !== pathKey(root));
+      if (!next.worktrees.some(tree => tree.root === root)) conflict('cleanup root outside inventory');
+      next.cleanupPending = next.cleanupPending.filter(path => path !== root);
       return publish(expected, next);
     },
   };
@@ -213,7 +220,10 @@ function writerFor(dataRoot: string, binding: ProjectBinding, lease: WriterLease
 
 export async function withProjectWriter<T>(dataRoot: string, binding: ProjectBinding,
   action: (writer: ProjectWriter) => T | Promise<T>): Promise<Locked<T>> {
-  const pinnedBinding = copy(binding);
+  const pinnedBinding: ProjectBinding = {
+    mainRoot: binding.mainRoot, gitCommonDir: binding.gitCommonDir, gitExecutable: binding.gitExecutable,
+    gitCommonIdentity: { dev: binding.gitCommonIdentity.dev, ino: binding.gitCommonIdentity.ino },
+  };
   const projectId = projectIdFor(pinnedBinding);
   return withProtectedLock(dataRoot, { kind: 'project', projectId }, lease => action(writerFor(dataRoot, pinnedBinding, lease)));
 }
