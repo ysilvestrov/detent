@@ -70,6 +70,8 @@ Bootstrap є явною операцією з конкретного реліз�
 
 Прив'язка в захищеному локальному install state містить main checkout root, Git metadata identity, version/digest, дозволених reviewer/model/provider, host selection і hash погодженої capability. Це невеликий локальний запис для одного встановлення проєкту, без окремого сервісу чи довірчої бази.
 
+Git metadata identity включає фізичну identity canonical common directory, підтверджену trusted setup на підтриманій локальній ФС. Для першого продуктового schema v2 це `gitCommonIdentity: {dev, ino}` з bigint stat у вигляді десяткових рядків. Самі path strings не доводять, що за тим самим шляхом лишився погоджений репозиторій. Перед reuse й кожним review свіжа identity має збігатися; невизначена identity або заміна metadata дає needs-action. Case folding придатний для пошуку lock, але не для прирівнювання різних фізичних об'єктів у case-sensitive Windows directory. Читання збереженого запису й revoke offline checkout не відкривають metadata. Заміна identity потребує revoke й нового setup зі свіжою згодою. Старі development v2 без цього поля не отримують автоматичної міграції чи допуску; manual v1 зберігає чинний read-only контракт.
+
 Один захищений project record охоплює всі його версії та worktrees. Він містить enabled/revocation revision, погоджені capability hashes і inventory canonical worktree/config paths із pinned version/digest та станом pending/active. Перед першим config write під project lock атомарно додається pending entry, після перевірки запису він стає active. Recovery та revoke бачать обидва стани. Відсутній/offline worktree не вилучається мовчки. Видалення запису можливе лише після перевіреного Git-unregister або явного погодження користувача, без видалення його файлів.
 
 Корінь поточного запиту береться із перевіреного хостом контексту MCP-процесу. Cwd визначається до переходу в нейтральний reviewer-каталог. На кожному виклику перевіряються canonical root, точний checkout toplevel, common metadata identity і присутність у Git worktree list. Tool parameters не можуть підміняти root чи metadata path. Зміна cwd/session root після запуску означає refresh/restart MCP, а не стару прив'язку.
@@ -85,6 +87,8 @@ Project config у main checkout та кожному linked worktree вказує
 ## Згода і конфігурація Codex
 
 Мінімальна поверхня має один сервер `detent` і один tool `cross_review`. В existing namespace collision install показує conflict і не затирає сторонню конфігурацію.
+
+Scope містить exact canonical Node path; фактичний Node поточного MCP-процесу звіряється зі свіжим scope перед кожним review. Перезапис TOML не є доказом перезапуску старої сесії. Набір hosts також потребує native enforcement: спільний TOML можуть споживати CLI і Desktop. Якщо native contract не доводить обмеження саме погодженим набором споживачів, approve не записується й результат needs-action. MCP clientInfo, довільний host flag або environment не є таким доказом.
 
 Приклад структури для підтриманого Codex наведений як продуктова форма перевіреного П-8-контракту.
 
@@ -158,6 +162,8 @@ Project config/state пишуться temp+rename в тому самому ка�
 
 Конфлікт preflight дає exit 4 без застосування плану. Пізній IO failure записує фактичний partial state й дає неповний setup, зберігаючи попередні працездатні configs, де їх не замінено. Немає автоматичних recursive deletes, Git stash, checkout змін користувача чи cleanup старих копій.
 
+Збій підготовки приватного claim/abandon temp може лишити неоприлюднений артефакт без зайнятого public lock. Діагностика розрізняє його й опублікований owner; repair виконується вручну після перевірки точного шляху, ownership і відсутності чинного writer. Пошкоджений або невизначений owner не видаляється автоматично. Окремої команди очищення це встановлення не додає.
+
 --dry-run не пише, не бере locks, не запитує згоду, не запускає моделі й не витрачає ліміти. Runtime перевіряється без виконання project code. --help для CLI та підкоманд дає exit 0 без Git, мережі, записів і reviewer.
 
 ## Doctor і статуси
@@ -168,7 +174,7 @@ Configured означає native config з точним server identity/version/
 
 Setup exit 0 для обраного Codex означає доставлені файли, verified runtime/binding і підтверджену конфігурацію дозволів для підтриманого host contract. Live-review не є передумовою цього exit 0. Відсутність інструмента в уже відкритій сесії показує needs-refresh і точну інструкцію почати нову сесію, без повторної згоди.
 
-Адаптер native proof читає свіжий effective config через підтриманий Codex app-server `config/read` із точним cwd та видимими layers/managed requirements, як у П-8. Версія, schema й surface звіряються з перевіреним support contract. Сам parse локального TOML, CLI --help чи config-only listing не достатні для permissionSetupComplete. Для Desktop адаптер має підтвердити, що proof endpoint відповідає налаштуванням саме цього Desktop-хоста. Якщо такий зв'язок не доведений, pending-перевірку може закрити native completed tool call у відповідній Desktop-сесії з ідентичністю встановленого server/binding. Стороння CLI snapshot не видається за Desktop proof. Unknown version, unreadable/stale effective state, managed override або відсутність потрібної native поверхні дають needs-action та exit 6 для обраного Codex. Межа configured/verified-in-session зберігається.
+Адаптер native proof читає свіжий effective config через підтриманий Codex app-server `config/read` із точним cwd та видимими layers/managed requirements, як у П-8. Версія, schema й surface звіряються з перевіреним support contract. Сам parse локального TOML, CLI --help чи config-only listing не достатні для permissionSetupComplete. Для Desktop адаптер має підтвердити, що proof endpoint відповідає налаштуванням саме цього Desktop-хоста. Початкова activation потребує незалежного Desktop-bound proof; pending або disabled сервер не допускає review для отримання власного дозволу. Native completed tool call у відповідній Desktop-сесії з ідентичністю встановленого server/binding доповнює доказ після безпечної activation і встановлює verified-in-session. Discovery/handshake самі по собі не закривають перевірку effective permissions. За відсутності незалежного proof результат needs-action/6. Стороння CLI snapshot не видається за Desktop proof. Unknown version, unreadable/stale effective state, managed override або відсутність потрібної native поверхні дають needs-action та exit 6 для обраного Codex. Межа configured/verified-in-session зберігається.
 
 Usage exit 2, preflight conflict 4, незавершений setup 6. Permission skip/deny/unknown host policy для обраного Codex дає 6 із filesInstalled=true, якщо доставка завершена. Claude-only зберігає чинні exit-коди. Успішний dry-run дає 0 як план, без твердження про ready. Native managed deny має пріоритет. Detent не послаблює його й не підміняє повторним shell/npx запуском.
 
@@ -205,6 +211,8 @@ Codex документує read-only .codex у вбудованому :workspace
 | Захищені config і код | native boundary evidence | Write-handle позитивного контролю дозволено, config/installed-code EPERM, незмінні хеші | П-9 для поточного native host, інші surfaces потребують перевірки |
 | Власник writer lock завершився | `owner.json`, стан `abandoned` | Local PID перевірено з результатом ESRCH, той самий owner/token повторно звірено перед атомарною зміною; збережений факт не перевіряє вже повторно виданий PID | Цільові unit/process tests; захист фактичних шляхів лишається умовою product install |
 | Збережений scope відповідає своїм полям | `scopes[].scopeHash` | Версійований preimage прив'язує repo identity, Node/Git/reviewer paths, model, package version/digest і набір Codex hosts; hash не доводить згоду | Незалежні literal hash vectors та unit mutation tests; перевірка native identity й каналу згоди лишається умовою grant |
+| Metadata лишилися погодженим фізичним об'єктом | `gitCommonIdentity` і per-call admission | Trusted setup фіксує bigint dev/ino canonical directory; reader звіряє свіжий stat і exact canonical paths, заміна за тим самим шляхом відхиляється | Product regression для same-path replacement; підтримка actual volume має бути підтверджена до grant |
+| Працює погоджений Node | per-call v2 scope check | Native canonical process.execPath збігається зі свіжим protected scope, зокрема після update в уже відкритій сесії | Long-lived server regression; native executable protection окремо доводить installer |
 | Дозвіл налаштовано | permissionSetupComplete | Свіжий native effective config, binding enabled, host contract | П-8 CLI/ручний Desktop |
 | Користувач погодив scope | protected registration | Інтерактивний user або trusted native write approval, hash лише для цілісності | У spike чатова згода й host-approved записи, product installer channel ще не перевірений |
 | Згода працює між сесіями/worktrees | liveReviewVerified | Окремі completed tool calls і user prompt observation | П-8 CLI + Desktop |

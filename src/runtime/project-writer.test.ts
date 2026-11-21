@@ -1,10 +1,14 @@
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
+import { linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { PassThrough } from 'node:stream';
+import type { ClaudeReviewResult } from '../mcp/claude.js';
 import { gitEnvironment, readAdmission, type Capability } from '../mcp/registration.js';
-import { projectIdFor, type ProjectBinding, type ProtectedRecord, type Scope } from './project-record.js';
+import type { PreparedReview } from '../mcp/input.js';
+import { serveMcp } from '../mcp/server.js';
+import { parseProtectedRecord, projectIdFor, type ProjectBinding, type ProtectedRecord, type Scope } from './project-record.js';
 import { projectRegistrationPath, withProjectWriter, type ProjectWriter } from './project-writer.js';
 
 // Faults wrap real I/O; the writer has no testing hooks and all writes stay in owned fixtures.
@@ -59,7 +63,9 @@ function fixture() {
   const reviewer = join(base, 'owned-inert-reviewer.exe');
   writeFileSync(gitExecutable, 'owned inert executable fixture; never executed');
   writeFileSync(reviewer, 'owned inert reviewer fixture; never executed');
-  const binding: ProjectBinding = { mainRoot, gitCommonDir: join(mainRoot, '.git'), gitExecutable };
+  const gitCommonDir = join(mainRoot, '.git');
+  const { dev, ino } = lstatSync(gitCommonDir, { bigint: true });
+  const binding: ProjectBinding = { mainRoot, gitCommonDir, gitCommonIdentity: { dev: String(dev), ino: String(ino) }, gitExecutable };
   const capability: Capability = { ...pin, reviewers: [{ id: 'claude', executable: reviewer, model: 'test-model' }] };
   const scope: Scope = { hosts: ['codex-cli'], nodeExecutable: realpathSync.native(process.execPath) };
   return { base, mainRoot, linked, dataRoot, binding, capability, scope, path: projectRegistrationPath(dataRoot, binding) };
@@ -74,6 +80,79 @@ async function active(f: Fixture) {
 }
 
 describe('project writer transitions', () => {
+  test('round-trips a parsed binding and its scope at a different pin through a new registration', async () => {
+    const f = fixture();
+    await active(f);
+    const previous = parseProtectedRecord(JSON.parse(readFileSync(f.path, 'utf8')));
+    const widerBinding = { ...previous, extra: 'must stay out of the new registration' };
+    const binding: ProjectBinding = widerBinding;
+    const scope: Scope = previous.scopes[0]!;
+    const other = { ...f.capability, version: '2.0.0', digest: 'b'.repeat(64) };
+    const dataRoot = join(f.base, 'other-data');
+    mkdirSync(dataRoot);
+    await transact({ ...f, path: projectRegistrationPath(dataRoot, binding), dataRoot, binding }, w => {
+      const initial = w.prepare(null, f.mainRoot, f.capability, f.scope, 'interactive-user');
+      expect(initial).not.toHaveProperty('extra');
+      const next = w.prepare(initial.revision, f.mainRoot, other, scope, 'interactive-user');
+      expect(w.read()).toEqual(next);
+      expect(next.scopes.find(entry => entry.version === other.version)).toEqual({
+        version: other.version, digest: other.digest, hosts: f.scope.hosts, nodeExecutable: f.scope.nodeExecutable,
+        scopeHash: expect.stringMatching(/^[a-f0-9]{64}$/), source: 'interactive-user',
+      });
+    });
+  });
+
+  test('replaces the common directory identity only after explicit offline revoke and fresh consent', async () => {
+    const f = fixture();
+    const other = { ...f.capability, version: '2.0.0', digest: 'b'.repeat(64) };
+    await active(f);
+    await transact(f, w => { w.prepare(2, f.linked, other, f.scope, 'interactive-user'); w.activate(3, f.linked); });
+    const metadata = f.binding.gitCommonDir;
+    const oldStat = lstatSync(metadata, { bigint: true });
+    const oldIdentity = { dev: String(oldStat.dev), ino: String(oldStat.ino) };
+    renameSync(metadata, join(f.base, 'owned-offline-git'));
+    mkdirSync(metadata);
+    const newStat = lstatSync(metadata, { bigint: true });
+    const newIdentity = { dev: String(newStat.dev), ino: String(newStat.ino) };
+    const newBinding = { ...f.binding, gitCommonIdentity: newIdentity };
+    f.binding = newBinding;
+    expect(newIdentity).not.toEqual(oldIdentity);
+    expect(projectRegistrationPath(f.dataRoot, f.binding)).toBe(f.path);
+    renameSync(metadata, join(f.base, 'owned-not-yet-online-git'));
+    renameSync(f.linked, join(f.base, 'owned-offline-linked'));
+    await transact(f, w => {
+      const before = readFileSync(f.path);
+      expect(() => w.activate(4, f.mainRoot)).toThrow(/conflict.*metadata identity/i);
+      expect(() => w.prepare(4, f.mainRoot, f.capability, f.scope, 'interactive-user')).toThrow(/conflict.*metadata identity/i);
+      expect(readFileSync(f.path)).toEqual(before);
+      expect(w.revoke(4)).toMatchObject({ gitCommonIdentity: oldIdentity, revokedAt: 5, scopes: [], cleanupPending: [f.mainRoot, f.linked] });
+      expect(w.cleaned(5, f.mainRoot).cleanupPending).toEqual([f.linked]);
+    });
+    renameSync(join(f.base, 'owned-not-yet-online-git'), metadata);
+    await transact(f, w => {
+      expect(() => w.prepare(6, f.mainRoot, f.capability, f.scope)).toThrow(/consent/i);
+      const prepared = w.prepare(6, f.mainRoot, f.capability, f.scope, 'native-host-approval');
+      expect(prepared).toMatchObject({ gitCommonIdentity: newIdentity, revokedAt: 5, cleanupPending: [f.linked] });
+      expect(prepared.scopes.map(s => s.version)).toEqual([pin.version]);
+      expect(w.activate(7, f.mainRoot).worktrees.map(t => [t.version, t.state])).toEqual([[pin.version, 'active'], [other.version, 'pending']]);
+    });
+  });
+
+  test.skipIf(process.platform !== 'win32')('rejects a case-folded project lock collision between trusted bindings (injected)', async () => {
+    const f = fixture();
+    await active(f);
+    const secondMetadata = join(f.linked, '.git');
+    mkdirSync(secondMetadata);
+    const { dev, ino } = lstatSync(secondMetadata, { bigint: true });
+    const distinctBinding = {
+      ...f.binding, mainRoot: join(f.base, 'MAIN'), gitCommonDir: join(f.base, 'MAIN', '.git'),
+      gitCommonIdentity: { dev: String(dev), ino: String(ino) },
+    };
+    // Inject the shape a trusted harness would supply on a case-sensitive Windows directory.
+    expect(projectIdFor(distinctBinding)).toBe(projectIdFor(f.binding));
+    await expect(withProjectWriter(f.dataRoot, distinctBinding, w => w.activate(2, distinctBinding.mainRoot))).rejects.toThrow(/conflict.*binding identity/i);
+  });
+
   test('publishes linked-first pending inventory then activates only that checkout', async () => {
     const f = fixture();
     await transact(f, w => {
@@ -475,5 +554,84 @@ describe('real admission across publication and revoke', () => {
       await expect(readAdmission(f.path, f.mainRoot, pin)).rejects.toThrow(/disabled/i);
     });
     expect(readdirSync(dirname(f.path))).toEqual(['registration.json']);
+  });
+
+  test('a long-lived server rejects a replaced Node scope before preparing input (mocked process transition)', async () => {
+    const f = fixture();
+    const gitExecutable = realpathSync.native(resolve(execFileSync('git', ['--exec-path'], {
+      encoding: 'utf8', windowsHide: true, env: gitEnvironment(),
+    }).trim(), process.platform === 'win32' ? 'git.exe' : 'git'));
+    execFileSync(gitExecutable, ['init', '-q', '-b', 'main'], { cwd: f.mainRoot, windowsHide: true, env: gitEnvironment() });
+    f.binding = { ...f.binding, gitExecutable };
+    await active(f);
+
+    const newNode = join(f.base, 'owned-inert-new-node.exe');
+    writeFileSync(newNode, 'owned inert fixture representing a replacement Node executable');
+    const neutralCwd = join(f.base, 'neutral');
+    mkdirSync(neutralCwd);
+    const prepareReview = vi.fn(async (): Promise<PreparedReview> => ({
+      mode: 'diff', author: 'codex', commits: { head: 'b'.repeat(40) }, coverage: [], text: 'fixture',
+      inputSha256: 'c'.repeat(64),
+    }));
+    const runClaudeReview = vi.fn(async (): Promise<ClaudeReviewResult> => ({
+      report: 'No findings\nCROSS-REVIEW-RESULT: 0 findings', findings: 0, model: 'fixture',
+      tools: [], mcpServers: [], toolUseCount: 0,
+    }));
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const options = { registrationPath: f.path, cwd: f.mainRoot, identity: pin, neutralCwd };
+    const start = (from: PassThrough, to: PassThrough) =>
+      serveMcp({ ...options, input: from, output: to }, { prepareReview, runClaudeReview });
+    const send = (stream: PassThrough, value: unknown): void => { stream.write(JSON.stringify(value) + '\n'); };
+    const initialize = (stream: PassThrough): void => {
+      send(stream, { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05' } });
+      send(stream, { jsonrpc: '2.0', method: 'notifications/initialized' });
+    };
+    const call = (stream: PassThrough): void => {
+      send(stream, { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'cross_review', arguments: { author: 'codex', kind: 'code', base: 'main', head: 'HEAD' } } });
+    };
+    const responses = output[Symbol.asyncIterator]();
+    const done = start(input, output);
+    // Consume RPC messages one at a time so scope changes after the old server's startup.
+    try {
+      initialize(input);
+      expect(JSON.parse(String((await responses.next()).value))).toMatchObject({ id: 1, result: {} });
+      await transact(f, w => {
+        const next = w.prepare(2, f.mainRoot, f.capability, { ...f.scope, nodeExecutable: newNode }, 'interactive-user');
+        w.activate(next.revision, f.mainRoot);
+      });
+      call(input);
+      const stale = JSON.parse(String((await responses.next()).value));
+      expect(stale).toMatchObject({ id: 2, result: { isError: true, structuredContent: { status: 'needs-action', reason: expect.stringMatching(/running Node/i) } } });
+      expect(prepareReview).not.toHaveBeenCalled();
+      expect(runClaudeReview).not.toHaveBeenCalled();
+    } finally {
+      input.end();
+      output.end();
+      await done;
+    }
+
+    await expect(start(new PassThrough(), new PassThrough())).rejects.toThrow(/running Node/i);
+    const initialNode = process.execPath;
+    process.execPath = newNode;
+    const freshInput = new PassThrough();
+    const freshOutput = new PassThrough();
+    const freshResponses = freshOutput[Symbol.asyncIterator]();
+    const fresh = start(freshInput, freshOutput);
+    try {
+      initialize(freshInput);
+      expect(JSON.parse(String((await freshResponses.next()).value))).toMatchObject({ id: 1, result: {} });
+      call(freshInput);
+      expect(JSON.parse(String((await freshResponses.next()).value))).toMatchObject({
+        id: 2, result: { structuredContent: { status: 'completed', effectiveRoot: f.mainRoot, revision: 4 } },
+      });
+      expect(prepareReview).toHaveBeenCalledTimes(1);
+      expect(runClaudeReview).toHaveBeenCalledTimes(1);
+    } finally {
+      freshInput.end();
+      freshOutput.end();
+      process.execPath = initialNode;
+      await fresh;
+    }
   });
 });
