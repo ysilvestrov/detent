@@ -11,6 +11,7 @@ import { projectRegistrationPath, withProjectWriter, type ProjectWriter } from '
 const faults = vi.hoisted(() => ({
   afterTemporary: undefined as undefined | ((path: string) => void),
   afterRegistrationRead: undefined as undefined | { path: string; action: () => void },
+  afterStagedRead: undefined as undefined | { path: string; remaining: number; action: () => void },
   failRename: false,
 }));
 vi.mock('node:fs', async importOriginal => {
@@ -21,6 +22,11 @@ vi.mock('node:fs', async importOriginal => {
       if (String(args[0]) === faults.afterRegistrationRead?.path) {
         const action = faults.afterRegistrationRead.action;
         faults.afterRegistrationRead = undefined;
+        action();
+      }
+      if (String(args[0]) === faults.afterStagedRead?.path && --faults.afterStagedRead.remaining === 0) {
+        const action = faults.afterStagedRead.action;
+        faults.afterStagedRead = undefined;
         action();
       }
       return bytes;
@@ -40,7 +46,7 @@ vi.mock('node:fs', async importOriginal => {
     },
   };
 });
-afterEach(() => { faults.afterTemporary = undefined; faults.afterRegistrationRead = undefined; faults.failRename = false; });
+afterEach(() => { faults.afterTemporary = undefined; faults.afterRegistrationRead = undefined; faults.afterStagedRead = undefined; faults.failRename = false; });
 
 const pin = { version: '1.2.3', digest: 'a'.repeat(64) };
 function fixture() {
@@ -349,6 +355,26 @@ describe('transaction pinning and safe publication', () => {
       expect(() => w.revoke(2)).toThrow(/ownership changed/i);
       expect(readFileSync(f.path)).toEqual(before);
     })).rejects.toThrow(/ownership changed/i);
+    expect(readFileSync(ownerPath, 'utf8')).toBe(foreign);
+  });
+
+  test('refuses a lost lease during the second staged read before rename', async () => {
+    const f = fixture();
+    await active(f);
+    const before = readFileSync(f.path);
+    const ownerPath = join(f.dataRoot, 'locks', 'projects', projectIdFor(f.binding), 'owner.json');
+    let foreign = '';
+    await expect(withProjectWriter(f.dataRoot, f.binding, w => {
+      faults.afterTemporary = temporary => {
+        faults.afterStagedRead = { path: temporary, remaining: 2, action: () => {
+          const owner = JSON.parse(readFileSync(ownerPath, 'utf8')) as { pid: number; token: string; state: string };
+          foreign = JSON.stringify({ ...owner, token: '22222222-2222-4222-8222-222222222222' });
+          writeFileSync(ownerPath, foreign);
+        } };
+      };
+      expect(() => w.revoke(2)).toThrow(/ownership changed/i);
+    })).rejects.toThrow(/ownership changed/i);
+    expect(readFileSync(f.path)).toEqual(before);
     expect(readFileSync(ownerPath, 'utf8')).toBe(foreign);
   });
 
