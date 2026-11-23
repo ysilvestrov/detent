@@ -576,6 +576,29 @@ describe('install: explicit hosts and incomplete Codex setup', () => {
     expect(await s.run(['--hosts', 'codex-desktop', '--permissions', 'apply', '--proposal', 'missing.json', '--expect-hash', 'a'.repeat(64)])).toBe(4);
     expect(s.snapshot()).toEqual(before);
   }, E2E_TIMEOUT);
+  test('tracked Codex config still conflicts when Git has an alternate index', async () => {
+    const s = setup();
+    s.putRepo('.codex/config.toml', '# tracked config\n');
+    expect(spawnSync('git', ['add', '--', '.codex/config.toml'], { cwd: s.repo, env: s.env }).status).toBe(0);
+    s.env.GIT_INDEX_FILE = join(s.plain, 'alternate-index');
+    expect(spawnSync('git', ['read-tree', '--empty'], { cwd: s.repo, env: s.env }).status).toBe(0);
+    const before = s.snapshot();
+    expect(await s.run(['--hosts', 'codex-cli'])).toBe(4);
+    expect(s.snapshot()).toEqual(before);
+    expect(s.err()).toEqual(['install: .codex/config.toml is tracked; nothing written']);
+  }, E2E_TIMEOUT);
+  test('tracked Codex config still conflicts when Git is directed to a foreign repository', async () => {
+    const s = setup();
+    s.putRepo('.codex/config.toml', '# tracked config\n');
+    expect(spawnSync('git', ['add', '--', '.codex/config.toml'], { cwd: s.repo, env: s.env }).status).toBe(0);
+    expect(spawnSync('git', ['init', '-q', '-b', 'main'], { cwd: s.plain, env: s.env }).status).toBe(0);
+    s.env.GIT_DIR = join(s.plain, '.git');
+    s.env.GIT_WORK_TREE = s.repo;
+    const before = s.snapshot();
+    expect(await s.run(['--hosts', 'codex-cli'])).toBe(4);
+    expect(s.snapshot()).toEqual(before);
+    expect(s.err()).toEqual(['install: .codex/config.toml is tracked; nothing written']);
+  }, E2E_TIMEOUT);
   test.each([[], ['--hosts', 'agy'], ['--hosts', 'codex-cli', '--permissions', 'skip']])('tracked config is untouched when no config change is intended: %j', async (...args) => {
     const s = setup();
     s.putRepo('.codex/config.toml', '# tracked config\n');
@@ -598,5 +621,34 @@ describe('install: explicit hosts and incomplete Codex setup', () => {
     const before = s.snapshot();
     expect(await s.run([], s.repo, async () => { throw new Error('unexpected chooser'); })).toBe(4);
     expect(s.snapshot()).toEqual(before);
+  }, E2E_TIMEOUT);
+  test('a skill created during the host prompt conflicts before delivery', async () => {
+    const s = setup();
+    const path = '.agents/skills/detent-pr-slicing/SKILL.md';
+    const ownSkill = 'created while choosing a host\n';
+    const status = await s.run([], s.repo, async () => {
+      s.putRepo(path, ownSkill);
+      return ['agy'];
+    });
+    expect(status).toBe(4);
+    expect(s.tree()).toEqual([path]);
+    expect(s.read(path)).toBe(ownSkill);
+    expect(s.err()).toEqual([
+      `install: conflict: ${path}: differs from what detent would write and has no manifest record`,
+      'install: nothing written; restore this file by hand or move the change outside the markers, then run install again',
+    ]);
+  }, E2E_TIMEOUT);
+  test('target aliases created during the host prompt are rejected before delivery', async () => {
+    const s = setup();
+    const status = await s.run([], s.repo, async () => {
+      s.putRepo('AGENTS.md', '# shared\n');
+      linkSync(join(s.repo, 'AGENTS.md'), join(s.repo, 'CLAUDE.md'));
+      return null;
+    });
+    expect(status).toBe(2);
+    expect(s.tree()).toEqual(['AGENTS.md', 'CLAUDE.md']);
+    expect(s.read('AGENTS.md')).toBe('# shared\n');
+    expect(s.read('CLAUDE.md')).toBe('# shared\n');
+    expect(s.err()).toEqual(['install: CLAUDE.md and AGENTS.md are the same on disk (a link); install one target: --claude or --agents']);
   }, E2E_TIMEOUT);
 });
