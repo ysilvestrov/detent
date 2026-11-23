@@ -36,11 +36,13 @@ at the repository root; read their values there.
    - Cover boundaries, empty inputs and errors, not only the happy path.
    - Do not compute the expected value by repeating production logic in the test.
 
+<!-- detent:run constitution begin -->
 6. **The reviewer is not the author.** Before a PR, and before a spec goes to the owner, a model
    of another family reviews it through `npx -y @ysilvestrov/detent cross-review`. The protocol is
    in the `detent-cross-review` skill. The review in CI (`detent pr-review`) complements
    `cross-review` and does not replace it; the rule of another family applies only to
    `cross-review`.
+<!-- detent:run constitution end -->
 
 7. **Superpowers overrides** (apply only when Superpowers is installed). They name behaviour, not
    branch names inside those skills, because branch names change between releases. These
@@ -55,7 +57,7 @@ at the repository root; read their values there.
      - Sizing is the estimate game of `detent-design-spec`, not the author naming a size: the
        question that ends your first message is the owner's size (XS–XL), and yours comes only
        after an approach is picked.
-     - Before the owner sees a spec: builder check, then `cross-review --spec`. The builder is of
+     - Before the owner sees a spec: builder check, then spec review per `detent-cross-review`. The builder is of
        your family and is not the reviewer of rule 6; its questions only the owner can answer go
        into the spec's questions for the owner, not a separate round. More than three such
        questions means the spec is not ready: ask them in one message before the cross-review.
@@ -71,7 +73,7 @@ at the repository root; read their values there.
      the run: it is an amendment that returns the spec for approval. Never delete the plan's
      workspace; rule 8 applies.
    - `superpowers:finishing-a-development-branch`: do not ask for the base branch: rebase on
-     `baseBranch`, run the gate, run `cross-review`, then open the PR by default, without asking,
+     `baseBranch`, run the gate, run the PR review per `detent-cross-review`, then open the PR by default, without asking,
      against the branch `baseBranch` names (without the remote). Only a human merges.
 
 8. **Deletion.** Never type a recursive delete as a command (`rm -r…`, `Remove-Item -Recurse`,

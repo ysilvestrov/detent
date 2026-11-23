@@ -3,6 +3,7 @@ import { describe, test, expect } from 'vitest';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { renderRunText } from './install/blocks.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const read = (rel: string) => readFileSync(join(root, rel), 'utf8');
@@ -175,7 +176,7 @@ describe('constitution', () => {
   });
   test.each([
     ['sizing is the estimate game', "the question that ends your first message is the owner's size (XS–XL), and yours comes only after an approach is picked."],
-    ['builder check before cross-review, not a reviewer', 'Before the owner sees a spec: builder check, then `cross-review --spec`. The builder is of your family and is not the reviewer of rule 6;'],
+    ['builder check before cross-review, not a reviewer', 'Before the owner sees a spec: builder check, then spec review per `detent-cross-review`. The builder is of your family and is not the reviewer of rule 6;'],
     ['more than three owner questions: one message before the cross-review', 'More than three such questions means the spec is not ready: ask them in one message before the cross-review.'],
     ['a spike commits nothing', 'A spike commits nothing.'],
     ['specs in monthly folders', 'Specs go to `<specsDir>/<YYYY-MM>/`, never flat.'],
@@ -184,7 +185,7 @@ describe('constitution', () => {
     ['the core plan ends in its end-to-end review', 'the final review of a core plan is its end-to-end review: write the harness plan next, and finish the branch only after the last plan.'],
     ['an owner-section ruling stops the run', "A ruling that would change the spec's owner section stops the run"],
     ['the plan workspace is not deleted', "Never delete the plan's workspace; rule 8 applies."],
-    ['finishing takes baseBranch and runs cross-review', 'do not ask for the base branch: rebase on `baseBranch`, run the gate, run `cross-review`, then open the PR by default'],
+    ['finishing takes baseBranch and runs cross-review', 'do not ask for the base branch: rebase on `baseBranch`, run the gate, run the PR review per `detent-cross-review`, then open the PR by default'],
   ])('rule 7: %s', (_name, phrase) => {
     expect(flat.includes(phrase)).toBe(true);
   });
@@ -194,8 +195,10 @@ describe('constitution', () => {
   test('does not name the bounded branch', () => {
     expect(text.includes('bounded')).toBe(false);
   });
-  test('is the block body only: no markers, no dev-cycle line', () => {
-    expect(text.includes('<!--')).toBe(false);
+  test('is the block body only: valid run fragments, no outer block markers or dev-cycle line', () => {
+    expect(() => renderRunText(text, 'claude')).not.toThrow();
+    expect(text.includes('<!-- detent:constitution')).toBe(false);
+    expect(text.replace(/^<!-- detent:run [a-z][a-z-]* (?:begin|end) -->\r?$/gm, '').includes('<!--')).toBe(false);
     expect(text.includes('detent-dev-cycle')).toBe(false);
   });
   test('has the eight rules', () => {

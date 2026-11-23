@@ -1,7 +1,7 @@
 import { describe, test, expect } from 'vitest';
 import {
   AGENTS_AUTHOR_LINE, BLOCK_BEGIN, BLOCK_END, DEV_CYCLE_LINE,
-  appendBlock, blockInner, findBlock, renderBlock, replaceAuthorLine, replaceBlock,
+  appendBlock, blockInner, findBlock, renderBlock, renderRunText, replaceAuthorLine, replaceBlock,
 } from './blocks.js';
 
 const B = '<!-- detent:constitution v1 begin — edit outside these markers; `npx -y @ysilvestrov/detent install` rewrites this block -->';
@@ -137,5 +137,43 @@ describe('replaceAuthorLine', () => {
     expect(() => replaceAuthorLine('<!-- detent:author end -->\n<!-- detent:author begin -->\n', 'NEW')).toThrow(
       'detent:author markers must form exactly one pair',
     );
+  });
+});
+
+describe('renderRunText', () => {
+  const render = renderRunText;
+  const review = '<!-- detent:run review begin -->\nold CLI\n<!-- detent:run review end -->';
+  test('leaves unmarked text and Claude plugin text byte-identical', () => {
+    expect(render('plain\r\n', 'agents')).toBe('plain\r\n');
+    expect(render(`top\r\n${review}\r\nbottom`, 'claude')).toBe(`top\r\n${review}\r\nbottom`);
+  });
+  test('renders independent pairs while preserving every byte outside their marker lines', () => {
+    const source = `top\r\n${review}\r\nmiddle\r\n<!-- detent:run spec begin -->\nold spec\n<!-- detent:run spec end -->\r\nbottom`;
+    const result = render(source, 'agents');
+    expect(result.startsWith('top\r\n<!-- detent:run review begin -->\n')).toBe(true);
+    expect(result).toContain('<!-- detent:run review end -->\r\nmiddle\r\n<!-- detent:run spec begin -->\n');
+    expect(result.endsWith('<!-- detent:run spec end -->\r\nbottom')).toBe(true);
+    expect(result).toContain('{author:"codex",kind:"code",base,head:"HEAD"}');
+    expect(result).toContain('{author:"codex",kind:"spec",path,revision:"HEAD"}');
+    expect(result).not.toContain('old CLI');
+    expect(result).not.toContain('old spec');
+  });
+  test('supports repeated independent fragments and preserves CRLF marker lines', () => {
+    const source = `${review.replaceAll('\n', '\r\n')}\r\n${review}`;
+    const result = render(source, 'agents');
+    expect(result.split('{author:"codex",kind:"code",base,head:"HEAD"}')).toHaveLength(3);
+    expect(result.startsWith('<!-- detent:run review begin -->\r\n')).toBe(true);
+    expect(result).toContain('<!-- detent:run review end -->\r\n<!-- detent:run review begin -->\n');
+  });
+  test.each([
+    '<!-- detent:run review begin -->\nx\n',
+    '<!-- detent:run review end -->\n',
+    '<!-- detent:run review end -->\n<!-- detent:run review begin -->\n',
+    '<!-- detent:run review begin -->\n<!-- detent:run spec begin -->\n<!-- detent:run review end -->\n<!-- detent:run spec end -->\n',
+    '<!-- detent:run unknown begin -->\nx\n<!-- detent:run unknown end -->\n',
+    '<!-- detent:run review start -->\n',
+  ])('rejects malformed shipped markers even for Claude: %s', (text) => {
+    expect(() => render(text, 'claude')).toThrow('detent:run');
+    expect(() => render(text, 'agents')).toThrow('detent:run');
   });
 });

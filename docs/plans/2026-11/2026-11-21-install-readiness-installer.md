@@ -28,7 +28,7 @@
 
 ### Task 1. Інструкції запуску в реальних доставлених файлах
 
-**Файли.** `src/install/blocks.ts`, `src/install/plan.ts` і відповідні `.test.ts`, `src/commands/install.test.ts`, `constitution/constitution.md`, `skills/cross-review/SKILL.md`, `skills/design-spec/SKILL.md`, `skills/design-spec/spec-format.md`, за наявності host-specific інструкції також `skills/dev-cycle/SKILL.md`. Перевірити доставлені файли всіх чотирьох скілів, включно з pr-slicing.
+**Файли.** `src/install/blocks.ts`, `src/install/plan.ts` і відповідні `.test.ts`, `src/commands/install.test.ts`, `src/content.test.ts`, `constitution/constitution.md`, `skills/cross-review/SKILL.md`, `skills/design-spec/SKILL.md`, `skills/design-spec/spec-format.md`, за наявності host-specific інструкції також `skills/dev-cycle/SKILL.md`. Перевірити доставлені файли всіх чотирьох скілів, включно з pr-slicing.
 
 **Інтерфейс.** `renderRunText(text: string, target: Target): string` у `blocks.ts`, поряд із `replaceAuthorLine`. Для машинного вибору секції кожний окремий фрагмент має paired line markers `<!-- detent:run <key> begin -->`, `<!-- detent:run <key> end -->`. Використати фіксовані ключі за змістом фрагмента, зокрема `review`, `spec`, `protocol`. Вихідний вміст між ними читається Claude plugin без renderer. Для agents підставляти відповідний Codex/Antigravity текст. Відсутність маркерів лишає текст незмінним. Непарні/перехресні/невідомі маркери у shipped source дають помилку до записів. Дозволити кілька незалежних пар у документі. YAML description має залишатися валідним і правдивим у двох targets.
 

@@ -1,18 +1,20 @@
 ---
 name: detent-cross-review
-description: Use when a design spec is committed and about to go to the owner, or when the gate is green, the branch is rebased and a PR is about to be opened. Runs `npx -y @ysilvestrov/detent cross-review` by a model of another family and covers the author flag, the background run, the marker, triage of findings and reviewer failures.
+description: Use when a design spec is committed and about to go to the owner, or when the gate is green, the branch is rebased and a PR is about to be opened.
 ---
 
 # Cross-review: the reviewer is not the author
 
-A model of another family reviews the work before the owner sees it. The CLI picks the reviewer
+A model of another family reviews the work before the owner sees it. Detent picks the reviewer
 and checks that its model family differs from yours; you tell it who you are.
 
 ## Who you are
 
+<!-- detent:run author begin -->
 <!-- detent:author begin -->
 You are Claude: pass --author claude.
 <!-- detent:author end -->
+<!-- detent:run author end -->
 
 ## When
 
@@ -29,6 +31,7 @@ its description.
 
 ## Run
 
+<!-- detent:run review begin -->
 ```
 npx -y @ysilvestrov/detent cross-review --author <id>                # the branch against baseBranch
 npx -y @ysilvestrov/detent cross-review --author <id> --spec <file>  # a committed spec
@@ -41,6 +44,7 @@ npx -y @ysilvestrov/detent cross-review --author <id> --spec <file>  # a committ
 - Progress, errors and the path of the reviewer's report (`Report: <path>`, inside `tmpDir`) go to
   stderr. The marker is the single stdout line: take the text after `PR marker: ` or
   `Spec marker: `.
+<!-- detent:run review end -->
 
 ## Triage
 
@@ -56,6 +60,7 @@ in the `language` from `detent.json`:
 
 The report is not committed, so the table is the only trace of the review.
 
+<!-- detent:run protocol begin -->
 ## Exit codes
 
 - **0**: reviewed. Triage as above.
@@ -70,3 +75,4 @@ The report is not committed, so the table is the only trace of the review.
   reviewer failure.
 - **3**: a nested run: you are inside a review yourself (`CROSS_REVIEW_ACTIVE=1`). Do not run the
   review from there; this is not a reviewer failure either.
+<!-- detent:run protocol end -->

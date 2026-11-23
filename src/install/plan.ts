@@ -3,7 +3,7 @@
 // caller reads the disk and passes the texts in.
 import { DEFAULT_CONFIG, parseConfig } from '../config.js';
 import { TARGETS, type Target } from './args.js';
-import { AGENTS_AUTHOR_LINE, appendBlock, blockInner, findBlock, renderBlock, replaceAuthorLine, replaceBlock } from './blocks.js';
+import { AGENTS_AUTHOR_LINE, appendBlock, blockInner, findBlock, renderBlock, renderRunText, replaceAuthorLine, replaceBlock } from './blocks.js';
 import { MANIFEST_PATH, hashContent, parseManifest, serializeManifest, type Manifest, type ManifestEntry } from './manifest.js';
 import type { SuperpowersDetection } from './superpowers.js';
 
@@ -102,6 +102,13 @@ export function planInstall(input: InstallInput): InstallPlan {
   if (!config.ok) return { ok: false, error: config.error };
   const old = parsedManifest.manifest;
 
+  // Validate every shipped source before building actions, including unselected targets.
+  try {
+    for (const source of [...Object.values(input.sources.skills), input.sources.constitution]) renderRunText(source, 'claude');
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+
   const targets = selected(input.targets);
   const actions: Action[] = [];
   const conflicts: Conflict[] = [];
@@ -117,7 +124,8 @@ export function planInstall(input: InstallInput): InstallPlan {
       const path = skillPath(target, key);
       shipped.add(path);
       const source = toLF(input.sources.skills[key] as string);
-      const desired = target === 'agents' ? replaceAuthorLine(source, AGENTS_AUTHOR_LINE) : source;
+      const authored = target === 'agents' ? replaceAuthorLine(source, AGENTS_AUTHOR_LINE) : source;
+      const desired = renderRunText(authored, target);
       next.files[path] = { sha256: hashContent(desired), version: input.version };
       const current = input.existing[path];
       if (current === undefined) {
@@ -140,7 +148,7 @@ export function planInstall(input: InstallInput): InstallPlan {
     const path = BLOCK_FILE[target];
     const present = input.superpowersFlag === undefined ? input.superpowers[target].found : input.superpowersFlag === 'yes';
     devCycleLine[target] = !present;
-    const inner = blockInner(input.sources.constitution, !present);
+    const inner = blockInner(renderRunText(input.sources.constitution, target), !present);
     const block = renderBlock(inner);
     next.blocks[path] = { sha256: hashContent(inner), version: input.version };
     const current = input.existing[path];
