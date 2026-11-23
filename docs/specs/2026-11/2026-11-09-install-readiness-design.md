@@ -1,20 +1,22 @@
 # Завершене встановлення Detent і проєктний дозвіл на cross-review
 
 Дата: 2026-11-09
-Статус: затверджено 2026-11-09
+Статус: затверджено 2026-11-23 (базовий контракт 2026-11-09, поправка до проєктної згоди 2026-11-23)
 Spec-review: claude/default @ 8a1d7c7 (author: codex) — 12 findings: 12 fixed, 0 rejected
 
 Ця редакція замінює попередній privileged launcher та пропозицію платформного host з Д-1. Попередні рішення й рев'ю доступні в Git. Поточний продукт ще не реалізує цей контракт. Уже написані runtime contract/store є придатними для повторного використання частинами.
+
+[Поправка про спільну проєктну згоду](2026-11-23-project-consent-amendment.md) схвалена 2026-11-23. Первинний Spec-review стосується базового дизайну; поправка пройшла builder check і рішення власника без повторного cross-review. Це не заміняє install-згоду або native proof.
 
 ## Для власника
 
 ### Мета
 
-Усі чотири скіли доступні після install. У Codex одна проєктна згода дозволяє повторні рев’ю committed-spec/PR локальною CLI іншої родини.
+Усі чотири скіли доступні після install. Одна проєктна згода для локальних Codex CLI/Desktop/IDE зі спільною project config дозволяє повторні рев’ю committed-spec/PR локальною CLI іншої родини.
 
 ### Що зміниться для тебе
 
-`detent install` показує версію, шляхи, reviewer-провайдерів, передачу матеріалів і витрати лімітів. Переданий провайдеру текст і вже витрачений ліміт відкликати неможливо. Згода охоплює repo та перевірені Git-worktrees; зміна версії/прав/провайдерів потребує update. Потрібні auth CLI та довіра хоста. Перший Codex adapter — Claude на Windows; інші ОС та agy-fallback потребують проби, до неї setup неповний. Claude/Antigravity зберігають чинні npx, скіли та reviewer.
+`detent install` показує версію, шляхи, reviewer-провайдерів, передачу матеріалів і витрати лімітів. Переданий текст і витрачений ліміт відкликати неможливо. Згода охоплює repo й перевірені worktrees з усіх локальних Codex-клієнтів спільної config: навіть необраний клієнт може ініціювати передачу й оплату. `--hosts` обирає перевірки готовності, а не право виклику. Зміна версії/прав/провайдерів потребує update. Потрібні auth CLI та штатна довіра хоста; managed deny не обходиться. Перший adapter — Claude на Windows, інші ОС й agy-fallback потребують проби. Claude/Antigravity зберігають чинний legacy шлях.
 
 ### На чому стоїть рішення
 
@@ -24,7 +26,7 @@ Spec-review: claude/default @ 8a1d7c7 (author: codex) — 12 findings: 12 fixed,
 
 ### Ключові рішення
 
-1. Один вузький project-scoped MCP; writable launcher відкинуто через підміну коду. Платформне signing вилучено після П-8.
+1. Один вузький project-scoped MCP для локальних Codex-клієнтів; ізоляцію frontend відкинуто через shared config. Writable launcher небезпечний підміною, платформне signing не додається.
 2. Самодостатній Node-пакет поза writable roots; імпорт проєктного коду відкинуто як небезпечний.
 3. Committed-текст без tools; читання checkout і запуск тестів відкинуто через ширші права.
 4. Захищені config/state та довірений install approval; підтвердження кожного review не виконує мету.
@@ -32,7 +34,7 @@ Spec-review: claude/default @ 8a1d7c7 (author: codex) — 12 findings: 12 fixed,
 
 ### Що стане гірше
 
-Потрібні локальна копія та config у worktrees; клон/переміщення потребують setup. Reviewer не запускає тести; без контексту перевірки явно не верифіковані. Повні head blobs разом обмежені 1 MiB, зокрема lockfiles. Binary/submodule/LFS та неоднозначний merge-base відхиляються. Tracked config потребує рішення; .agents scripts враховують exit 6. Видалення старих копій — окрема операція.
+Потрібні локальна копія й config у worktrees; клон/переміщення потребують setup. Необраний локальний Codex-клієнт теж може витрачати ліміт. Full-access не має гарантії захисту спільних файлів і може вплинути на наступні сесії. Reviewer не запускає тести; без контексту перевірки не верифіковані. Head blobs обмежені 1 MiB, зокрема lockfiles; binary/submodule/LFS та неоднозначний merge-base відхиляються. Tracked config потребує рішення, .agents scripts враховують exit 6. Видалення старих копій — окрема операція.
 
 ### Оцінка
 
@@ -40,7 +42,7 @@ Spec-review: claude/default @ 8a1d7c7 (author: codex) — 12 findings: 12 fixed,
 
 ### Питання до власника
 
-Відкритих питань немає; продовження реалізації погоджено власником 2026-11-09.
+Відкритих питань немає; реалізація погоджена 2026-11-09, спільна проєктна згода для локальних Codex-клієнтів — 2026-11-23. Фактичні install-зміни потребують окремого погодження точного scope.
 
 ## Контекст і сумісність
 
@@ -68,7 +70,7 @@ Bootstrap є явною операцією з конкретного реліз�
 
 ## Проєктна прив'язка і worktrees
 
-Прив'язка в захищеному локальному install state містить main checkout root, Git metadata identity, version/digest, дозволених reviewer/model/provider, host selection і hash погодженої capability. Це невеликий локальний запис для одного встановлення проєкту, без окремого сервісу чи довірчої бази.
+Прив'язка в захищеному локальному install state містить main checkout root, Git metadata identity, version/digest, дозволених reviewer/model/provider і hash погодженої capability для всіх локальних Codex-споживачів shared project config. Readiness targets та їхні докази зберігаються окремо від області згоди. Це невеликий локальний запис для одного встановлення проєкту, без окремого сервісу чи довірчої бази.
 
 Git metadata identity включає фізичну identity canonical common directory, підтверджену trusted setup на підтриманій локальній ФС. Для першого продуктового schema v2 це `gitCommonIdentity: {dev, ino}` з bigint stat у вигляді десяткових рядків. Самі path strings не доводять, що за тим самим шляхом лишився погоджений репозиторій. Перед reuse й кожним review свіжа identity має збігатися; невизначена identity або заміна metadata дає needs-action. Case folding придатний для пошуку lock, але не для прирівнювання різних фізичних об'єктів у case-sensitive Windows directory. Читання збереженого запису й revoke offline checkout не відкривають metadata. Заміна identity потребує revoke й нового setup зі свіжою згодою. Старі development v2 без цього поля не отримують автоматичної міграції чи допуску; manual v1 зберігає чинний read-only контракт.
 
@@ -86,9 +88,15 @@ Project config у main checkout та кожному linked worktree вказує
 
 ## Згода і конфігурація Codex
 
+Для Codex запит install-згоди й proposal прямо показують усіх локальних споживачів shared project config, включно з необраними CLI/Desktop/IDE, та відділяють їх від readiness targets. Схвалення специфікації або попередня згода передавати Detent-текст не є дозволом записати native config.
+
 Мінімальна поверхня має один сервер `detent` і один tool `cross_review`. В existing namespace collision install показує conflict і не затирає сторонню конфігурацію.
 
-Scope містить exact canonical Node path; фактичний Node поточного MCP-процесу звіряється зі свіжим scope перед кожним review. Перезапис TOML не є доказом перезапуску старої сесії. Набір hosts також потребує native enforcement: спільний TOML можуть споживати CLI і Desktop. Якщо native contract не доводить обмеження саме погодженим набором споживачів, approve не записується й результат needs-action. MCP clientInfo, довільний host flag або environment не є таким доказом.
+Scope містить exact canonical Node path; фактичний Node поточного MCP-процесу звіряється зі свіжим scope перед кожним review. Перезапис TOML не є доказом перезапуску старої сесії. Область споживачів фіксується як `codex-local-project`: всі локальні Codex-клієнти, які застосовують цю project config. Для Codex `--hosts` задає readiness targets і не ізолює доступ; `agy` лишається чинним ручним setup. Штатна довіра до проєкту та effective managed deny зберігаються. MCP clientInfo, flag або environment не видаються за attestation frontend чи profile.
+
+Новий версійований scope preimage фіксує ширшу область споживачів, фізичну Git identity, exact Node/Git/reviewer paths, model і package version/digest. Readiness targets не розширюють consent і не включаються в його hash. Старий selected-host scope не є згодою на нову область й не мігрується автоматично. Зміна лише readiness targets не створює нового grant або revoke: невдала перевірка нового target сама по собі не вимикає вже погоджений незмінний project grant.
+
+Захист і readiness заявляються лише для фактично перевіреного restricted host/profile. Інший локальний Codex-клієнт може використати project grant, якщо це дозволяє його native policy, без заяви про його готовність чи tamper protection. Цілісність спільних config/code/state між сесіями є передумовою гарантії. Виявлений drift або непідтверджені підстави скидають статус; немає гарантії виявити чи відновити підміну процесом із повними правами.
 
 Приклад структури для підтриманого Codex наведений як продуктова форма перевіреного П-8-контракту.
 
@@ -111,7 +119,7 @@ approval_mode = "approve"
 
 Перед записом один запит охоплює точний file/config diff, package version/digest, repository/worktree scope, перелік reviewer-провайдерів, передачу committed матеріалів, платні ліміти й нейтральні тимчасові записи. Читання credential-файлів нашим кодом не дозволяється. Авторизована reviewer CLI використовує власний штатний auth.
 
-Native .codex config, package і registration paths перевіряються на недоступність агентним записам у фактичному permission contract, включно з writable ancestors/aliases. Grant заборонено, якщо агент може підмінити command/args. Звичайна присутність каталогу в проєкті не є доказом захисту. Керований ignore entry та untracked стан config перевіряються як compatibility conditions під час install/doctor, їхня зміна дає needs-action. Якщо current host proof не охоплює захист виконуваного коду й native config, approve не записується.
+Native .codex config, package і registration paths перевіряються на недоступність агентним записам у фактичному permission contract, включно з writable ancestors/aliases. Grant заборонено, якщо агент у будь-якому обраному restricted context може підмінити command/args. Звичайна присутність каталогу в проєкті не є доказом захисту. Керований ignore entry та untracked стан config перевіряються як compatibility conditions під час install/doctor, їхня зміна дає needs-action. Якщо current host proof не охоплює захист виконуваного коду й native config, approve не записується.
 
 Додати `--permissions ask|apply|skip`, типово ask. При ask без TTY створюється локальний proposal й точна apply-команда, зависання чи автоматичної згоди немає. Агент може передати пропозицію користувачеві один раз. Відмова/skip лишає файли скілів, але не записує approve і не дає unattended-ready.
 
@@ -176,6 +184,8 @@ Setup exit 0 для обраного Codex означає доставлені �
 
 Адаптер native proof читає свіжий effective config через підтриманий Codex app-server `config/read` із точним cwd та видимими layers/managed requirements, як у П-8. Версія, schema й surface звіряються з перевіреним support contract. Сам parse локального TOML, CLI --help чи config-only listing не достатні для permissionSetupComplete. Для Desktop адаптер має підтвердити, що proof endpoint відповідає налаштуванням саме цього Desktop-хоста. Початкова activation потребує незалежного Desktop-bound proof; pending або disabled сервер не допускає review для отримання власного дозволу. Native completed tool call у відповідній Desktop-сесії з ідентичністю встановленого server/binding доповнює доказ після безпечної activation і встановлює verified-in-session. Discovery/handshake самі по собі не закривають перевірку effective permissions. За відсутності незалежного proof результат needs-action/6. Стороння CLI snapshot не видається за Desktop proof. Unknown version, unreadable/stale effective state, managed override або відсутність потрібної native поверхні дають needs-action та exit 6 для обраного Codex. Межа configured/verified-in-session зберігається.
 
+Policy та boundary обраних restricted contexts доводяться до надання прав. Після авторизованого запису, поки registration ще pending, потрібна нова перевірка фактичних effective command/args, entrypoint, binding і tool/approve. Лише після неї виконується activation. Невідповідність лишає setup незавершеним без review. Сама перевірка додаткового readiness target не надає й не відкликає незмінний project grant.
+
 Usage exit 2, preflight conflict 4, незавершений setup 6. Permission skip/deny/unknown host policy для обраного Codex дає 6 із filesInstalled=true, якщо доставка завершена. Claude-only зберігає чинні exit-коди. Успішний dry-run дає 0 як план, без твердження про ready. Native managed deny має пріоритет. Detent не послаблює його й не підміняє повторним shell/npx запуском.
 
 ## Проби і докази
@@ -210,7 +220,7 @@ Codex документує read-only .codex у вбудованому :workspace
 | Виконується pinned package | runtimeVerified | Захищений install path, інвентар і config identity | П-8 для spike, product acceptance обов'язкова |
 | Захищені config і код | native boundary evidence | Write-handle позитивного контролю дозволено, config/installed-code EPERM, незмінні хеші | П-9 для поточного native host, інші surfaces потребують перевірки |
 | Власник writer lock завершився | `owner.json`, стан `abandoned` | Local PID перевірено з результатом ESRCH, той самий owner/token повторно звірено перед атомарною зміною; збережений факт не перевіряє вже повторно виданий PID | Цільові unit/process tests; захист фактичних шляхів лишається умовою product install |
-| Збережений scope відповідає своїм полям | `scopes[].scopeHash` | Версійований preimage прив'язує repo identity, Node/Git/reviewer paths, model, package version/digest і набір Codex hosts; hash не доводить згоду | Незалежні literal hash vectors та unit mutation tests; перевірка native identity й каналу згоди лишається умовою grant |
+| Збережений scope відповідає своїм полям | `scopes[].scopeHash` | Версійований preimage прив'язує repo identity, Node/Git/reviewer paths, model, package version/digest і codex-local-project; readiness targets окремі, hash не доводить згоду | Нові consumer-scope vectors потрібні у завершальній інтеграції; поточні v2 vectors доводять лише попередній prototype. Native identity та канал згоди — окремі умови grant |
 | Metadata лишилися погодженим фізичним об'єктом | `gitCommonIdentity` і per-call admission | Trusted setup фіксує bigint dev/ino canonical directory; reader звіряє свіжий stat і exact canonical paths, заміна за тим самим шляхом відхиляється | Product regression для same-path replacement; підтримка actual volume має бути підтверджена до grant |
 | Працює погоджений Node | per-call v2 scope check | Native canonical process.execPath збігається зі свіжим protected scope, зокрема після update в уже відкритій сесії | Long-lived server regression; native executable protection окремо доводить installer |
 | Дозвіл налаштовано | permissionSetupComplete | Свіжий native effective config, binding enabled, host contract | П-8 CLI/ручний Desktop |
