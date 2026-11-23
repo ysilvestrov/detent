@@ -223,11 +223,19 @@ export async function install(argv: readonly string[], io: InstallIo): Promise<n
     // Discover the repository from this checkout, ignoring inherited repository and index overrides.
     const overrides = /^GIT_(DIR|COMMON_DIR|WORK_TREE|IMPLICIT_WORK_TREE|INDEX_FILE)$/i;
     const env = Object.fromEntries(Object.entries(io.env).filter(([key]) => !overrides.test(key)));
+    const unverifiable = 'cannot verify whether .codex/config.toml is tracked in this checkout; nothing written';
+    let checkout: string;
+    try {
+      checkout = gitToplevel(root, env);
+    } catch {
+      return fail(EXIT.conflict, unverifiable);
+    }
+    if (checkout !== root) return fail(EXIT.conflict, unverifiable);
     const tracked = spawnSync('git', ['--literal-pathspecs', 'ls-files', '--error-unmatch', '--', '.codex/config.toml'], {
       cwd: root, env, encoding: 'utf8', windowsHide: true,
     });
     if (tracked.error || (tracked.status !== 0 && tracked.status !== 1)) {
-      return fail(EXIT.conflict, 'cannot verify whether .codex/config.toml is tracked; nothing written');
+      return fail(EXIT.conflict, unverifiable);
     }
     if (tracked.status === 0) return fail(EXIT.conflict, '.codex/config.toml is tracked; nothing written');
   }

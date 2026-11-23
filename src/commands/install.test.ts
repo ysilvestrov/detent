@@ -599,6 +599,19 @@ describe('install: explicit hosts and incomplete Codex setup', () => {
     expect(s.snapshot()).toEqual(before);
     expect(s.err()).toEqual(['install: .codex/config.toml is tracked; nothing written']);
   }, E2E_TIMEOUT);
+  test('Codex config preflight rejects an enclosing checkout for a directed nested root', async () => {
+    const s = setup();
+    s.putRepo('nested/.codex/config.toml', '# tracked config in directed checkout\n');
+    expect(spawnSync('git', ['init', '-q', '-b', 'main'], { cwd: s.plain, env: s.env }).status).toBe(0);
+    const nested = join(s.repo, 'nested');
+    s.env.GIT_DIR = join(s.plain, '.git');
+    s.env.GIT_WORK_TREE = nested;
+    expect(spawnSync('git', ['add', '--', '.codex/config.toml'], { cwd: nested, env: s.env }).status).toBe(0);
+    const before = s.snapshot();
+    expect(await s.run(['--hosts', 'codex-cli'], nested)).toBe(4);
+    expect(s.snapshot()).toEqual(before);
+    expect(s.err()).toEqual(['install: cannot verify whether .codex/config.toml is tracked in this checkout; nothing written']);
+  }, E2E_TIMEOUT);
   test.each([[], ['--hosts', 'agy'], ['--hosts', 'codex-cli', '--permissions', 'skip']])('tracked config is untouched when no config change is intended: %j', async (...args) => {
     const s = setup();
     s.putRepo('.codex/config.toml', '# tracked config\n');
