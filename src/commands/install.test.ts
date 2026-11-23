@@ -8,7 +8,7 @@ import { linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSyn
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { install } from './install.js';
+import { install, USAGE, type InstallIo } from './install.js';
 
 const E2E_TIMEOUT = 60_000;
 
@@ -88,10 +88,10 @@ function setup() {
 
   let out: string[] = [];
   let err: string[] = [];
-  const run = (argv: string[], cwd = repo) => {
+  const run = (argv: string[], cwd = repo, chooseHosts?: InstallIo['chooseHosts']) => {
     out = [];
     err = [];
-    return install(argv, { cwd, env, home, out: (l) => out.push(l), err: (l) => err.push(l) });
+    return install(argv, { cwd, env, home, chooseHosts, out: (l) => out.push(l), err: (l) => err.push(l) });
   };
   const put = (dir: string, path: string, text: string) => {
     const file = join(dir, ...path.split('/'));
@@ -107,7 +107,7 @@ function setup() {
   // Path → bytes (base64) of every file outside .git.
   const snapshot = () => Object.fromEntries(tree().map((p) => [p, readFileSync(join(repo, ...p.split('/'))).toString('base64')]));
   return {
-    repo, home, plain, run, read, tree, snapshot,
+    repo, home, plain, env, run, read, tree, snapshot,
     putRepo: (path: string, text: string) => put(repo, path, text),
     putHome: (path: string, text: string) => put(home, path, text),
     out: () => out,
@@ -117,15 +117,16 @@ function setup() {
 
 const FULL_TREE = [...AGENTS_SKILLS, ...CLAUDE_SKILLS, '.detent/manifest.json', '.gitignore', 'AGENTS.md', 'CLAUDE.md', 'detent.json'];
 const PLAN_ORDER = [...CLAUDE_SKILLS, ...AGENTS_SKILLS, 'CLAUDE.md', 'AGENTS.md', 'detent.json', '.gitignore', '.detent/manifest.json'];
+const NO_HOST_STATUS = 'agents: files delivered; no host selected; permission setup incomplete; runtime and live review unverified';
 const NO_SUPERPOWERS = [
   'claude: Superpowers not found; detent-dev-cycle line in CLAUDE.md: yes',
   'agents: Superpowers not found; detent-dev-cycle line in AGENTS.md: yes',
 ];
 
 describe('install: first install', () => {
-  test('delivers requested-ref precedence alongside the default Codex examples', () => {
+  test('delivers requested-ref precedence alongside the default Codex examples', async () => {
     const s = setup();
-    expect(s.run([])).toBe(0);
+    expect(await s.run([])).toBe(6);
     for (const path of [
       '.agents/skills/detent-cross-review/SKILL.md',
       '.agents/skills/detent-design-spec/SKILL.md',
@@ -140,9 +141,9 @@ describe('install: first install', () => {
     expect(s.read('.agents/skills/detent-cross-review/SKILL.md')).toContain('base defaults to `baseBranch` from `detent.json`');
     expect(s.read('.claude/skills/detent-cross-review/SKILL.md')).toBe(packageFile('skills/cross-review/SKILL.md'));
   }, E2E_TIMEOUT);
-  test('real delivered review instructions separate Codex MCP from Antigravity and Claude CLI', () => {
+  test('real delivered review instructions separate Codex MCP from Antigravity and Claude CLI', async () => {
     const s = setup();
-    expect(s.run([])).toBe(0);
+    expect(await s.run([])).toBe(6);
     const review = s.read('.agents/skills/detent-cross-review/SKILL.md');
     expect(review).toContain('server `detent`');
     expect(review).toContain('{author:"codex",kind:"spec",path,revision:"HEAD"}');
@@ -169,12 +170,12 @@ describe('install: first install', () => {
       expect(s.read(path)).not.toMatch(/npx detent\b/);
     }
   }, E2E_TIMEOUT);
-  test('both targets: the file tree, the copied skills, both blocks, detent.json, .gitignore and the output', () => {
+  test('both targets: the file tree, the copied skills, both blocks, detent.json, .gitignore and the output', async () => {
     const s = setup();
-    expect(s.run([])).toBe(0);
+    expect(await s.run([])).toBe(6);
     expect(s.err()).toEqual([]);
     expect(s.tree()).toEqual(FULL_TREE);
-    expect(s.out()).toEqual([...PLAN_ORDER.map((p) => `create    ${p}`), ...NO_SUPERPOWERS]);
+    expect(s.out()).toEqual([...PLAN_ORDER.map((p) => `create    ${p}`), ...NO_SUPERPOWERS, NO_HOST_STATUS]);
 
     expect(CLAUDE_SKILLS.map((p) => s.read(p))).toEqual(SKILL_FILES.map((f) => packageFile(`skills/${f}`)));
     expect(AGENTS_SKILLS.slice(3).map((p) => s.read(p))).toEqual(SKILL_FILES.slice(3).map((f) => packageFile(`skills/${f}`)));
@@ -187,9 +188,9 @@ describe('install: first install', () => {
     expect(s.read('.gitignore')).toBe('tmp\n');
   }, E2E_TIMEOUT);
 
-  test('the manifest: the version, a hash of every written skill file, and of each block\'s inner text', () => {
+  test('the manifest: the version, a hash of every written skill file, and of each block\'s inner text', async () => {
     const s = setup();
-    expect(s.run([])).toBe(0);
+    expect(await s.run([])).toBe(6);
     const manifest = JSON.parse(s.read('.detent/manifest.json')) as { detentVersion: string; files: Record<string, unknown>; blocks: Record<string, unknown> };
     expect(manifest.detentVersion).toBe(VERSION);
     expect(Object.keys(manifest.files)).toEqual([...AGENTS_SKILLS, ...CLAUDE_SKILLS]);
@@ -200,9 +201,9 @@ describe('install: first install', () => {
     });
   }, E2E_TIMEOUT);
 
-  test('--claude: only .claude/ and CLAUDE.md, plus detent.json, .gitignore and the manifest', () => {
+  test('--claude: only .claude/ and CLAUDE.md, plus detent.json, .gitignore and the manifest', async () => {
     const s = setup();
-    expect(s.run(['--claude'])).toBe(0);
+    expect(await s.run(['--claude'])).toBe(0);
     expect(s.tree()).toEqual([...CLAUDE_SKILLS, '.detent/manifest.json', '.gitignore', 'CLAUDE.md', 'detent.json']);
     expect(s.out()).toEqual([
       ...[...CLAUDE_SKILLS, 'CLAUDE.md', 'detent.json', '.gitignore', '.detent/manifest.json'].map((p) => `create    ${p}`),
@@ -213,9 +214,9 @@ describe('install: first install', () => {
     expect(Object.keys(manifest.blocks)).toEqual(['CLAUDE.md']);
   }, E2E_TIMEOUT);
 
-  test('--dry-run prints the exact list and writes nothing', () => {
+  test('--dry-run prints the exact list and writes nothing', async () => {
     const s = setup();
-    expect(s.run(['--claude', '--dry-run'])).toBe(0);
+    expect(await s.run(['--claude', '--dry-run'])).toBe(0);
     expect(s.tree()).toEqual([]);
     expect(s.out()).toEqual([
       ...[...CLAUDE_SKILLS, 'CLAUDE.md', 'detent.json', '.gitignore', '.detent/manifest.json'].map((p) => `dry-run: create    ${p}`),
@@ -227,9 +228,9 @@ describe('install: first install', () => {
 });
 
 describe('install: again', () => {
-  test('legacy manifest-owned shared instructions upgrade once, keeping foreign constitution bytes', () => {
+  test('legacy manifest-owned shared instructions upgrade once, keeping foreign constitution bytes', async () => {
     const s = setup();
-    expect(s.run([])).toBe(0);
+    expect(await s.run([])).toBe(6);
     const legacy: Record<string, string> = {
       '.agents/skills/detent-cross-review/SKILL.md': '# Cross-review\nYou are Codex: pass --author codex.\nnpx -y @ysilvestrov/detent cross-review --author <id>\n',
       '.agents/skills/detent-design-spec/SKILL.md': '# Spec\nnpx -y @ysilvestrov/detent cross-review --spec <file>\n',
@@ -251,7 +252,7 @@ describe('install: again', () => {
     manifest.detentVersion = '0.4.0';
     s.putRepo('.detent/manifest.json', `${JSON.stringify(manifest, null, 2)}\n`);
 
-    expect(s.run([])).toBe(0);
+    expect(await s.run([])).toBe(6);
     expect(s.out().filter((line) => line.startsWith('update'))).toEqual([
       'update    .agents/skills/detent-cross-review/SKILL.md',
       'update    .agents/skills/detent-design-spec/SKILL.md',
@@ -261,14 +262,14 @@ describe('install: again', () => {
     expect(s.read('AGENTS.md')).toBe(`${head}${AGENTS_BLOCK_DEV}${tail}`);
     expect(s.read('.agents/skills/detent-cross-review/SKILL.md')).toContain('server `detent`');
     const upgraded = s.snapshot();
-    expect(s.run([])).toBe(0);
+    expect(await s.run([])).toBe(6);
     expect(s.snapshot()).toEqual(upgraded);
-    expect(s.out()).toEqual([...PLAN_ORDER.map((p) => `unchanged ${p}`), ...NO_SUPERPOWERS]);
+    expect(s.out()).toEqual([...PLAN_ORDER.map((p) => `unchanged ${p}`), ...NO_SUPERPOWERS, NO_HOST_STATUS]);
   }, E2E_TIMEOUT);
 
-  test('a user edit to legacy shared instructions blocks migration with exit 4 and no writes', () => {
+  test('a user edit to legacy shared instructions blocks migration with exit 4 and no writes', async () => {
     const s = setup();
-    expect(s.run([])).toBe(0);
+    expect(await s.run([])).toBe(6);
     const path = '.agents/skills/detent-cross-review/SKILL.md';
     const legacy = 'npx -y @ysilvestrov/detent cross-review --author codex\n';
     const manifest = JSON.parse(s.read('.detent/manifest.json')) as { files: Record<string, { sha256: string; version: string }> };
@@ -277,28 +278,28 @@ describe('install: again', () => {
     s.putRepo(path, `${legacy}My own rule\n`);
     s.putRepo('.gitignore', 'node_modules/\n');
     const before = s.snapshot();
-    expect(s.run([])).toBe(4);
+    expect(await s.run([])).toBe(4);
     expect(s.snapshot()).toEqual(before);
     expect(s.err()).toEqual([
       `install: conflict: ${path}: changed since detent wrote it (sha256 differs from the manifest)`,
       'install: nothing written; restore this file by hand or move the change outside the markers, then run install again',
     ]);
   }, E2E_TIMEOUT);
-  test('a second install changes no byte and reports everything unchanged', () => {
+  test('a second install changes no byte and reports everything unchanged', async () => {
     const s = setup();
-    expect(s.run([])).toBe(0);
+    expect(await s.run([])).toBe(6);
     const before = s.snapshot();
-    expect(s.run([])).toBe(0);
+    expect(await s.run([])).toBe(6);
     expect(s.snapshot()).toEqual(before);
-    expect(s.out()).toEqual([...PLAN_ORDER.map((p) => `unchanged ${p}`), ...NO_SUPERPOWERS]);
+    expect(s.out()).toEqual([...PLAN_ORDER.map((p) => `unchanged ${p}`), ...NO_SUPERPOWERS, NO_HOST_STATUS]);
   }, E2E_TIMEOUT);
 
-  test('a block the previous version wrote (old marker, old command, its manifest record): rewritten, the text outside stays', () => {
+  test('a block the previous version wrote (old marker, old command, its manifest record): rewritten, the text outside stays', async () => {
     const s = setup();
     const head = '# Acme\n\nOur own rules.\n';
     const tail = '\n## After the block\nStill ours.\n';
     s.putRepo('CLAUDE.md', head);
-    expect(s.run(['--claude'])).toBe(0);
+    expect(await s.run(['--claude'])).toBe(0);
     // What the previous version wrote: the old command in the marker and in the constitution text,
     // and the manifest record, a hash of that inner text.
     const OLD = (text: string) => text.replaceAll('npx -y @ysilvestrov/detent', 'npx detent');
@@ -309,18 +310,18 @@ describe('install: again', () => {
     manifest.blocks['CLAUDE.md'] = { sha256: sha(oldInner), version: '0.2.0' };
     s.putRepo('.detent/manifest.json', `${JSON.stringify(manifest, null, 2)}\n`);
 
-    expect(s.run(['--claude'])).toBe(0);
+    expect(await s.run(['--claude'])).toBe(0);
     expect(s.read('CLAUDE.md')).toBe(`${head}\n${BLOCK_DEV}${tail}`);
     expect(s.out()).toContain('update    CLAUDE.md');
   }, E2E_TIMEOUT);
 
-  test('a skill edited by hand: exit 4, the list, and every file byte-identical (an outdated .gitignore not appended)', () => {
+  test('a skill edited by hand: exit 4, the list, and every file byte-identical (an outdated .gitignore not appended)', async () => {
     const s = setup();
-    expect(s.run([])).toBe(0);
+    expect(await s.run([])).toBe(6);
     s.putRepo('.claude/skills/detent-design-spec/SKILL.md', 'my own version\n');
     s.putRepo('.gitignore', 'node_modules/\n');
     const before = s.snapshot();
-    expect(s.run([])).toBe(4);
+    expect(await s.run([])).toBe(4);
     expect(s.snapshot()).toEqual(before);
     expect(s.read('.gitignore')).toBe('node_modules/\n');
     expect(s.out()).toEqual([]);
@@ -330,12 +331,12 @@ describe('install: again', () => {
     ]);
   }, E2E_TIMEOUT);
 
-  test('conflicts with no manifest: nothing written at all, not even detent.json, .gitignore or the manifest', () => {
+  test('conflicts with no manifest: nothing written at all, not even detent.json, .gitignore or the manifest', async () => {
     const s = setup();
     s.putRepo('.agents/skills/detent-pr-slicing/SKILL.md', 'copied by hand, edited\n');
     s.putRepo('CLAUDE.md', `# Acme\n\n${BEGIN}\nhalf a block\n`);
     const before = s.snapshot();
-    expect(s.run([])).toBe(4);
+    expect(await s.run([])).toBe(4);
     expect(s.snapshot()).toEqual(before);
     expect(s.tree()).toEqual(['.agents/skills/detent-pr-slicing/SKILL.md', 'CLAUDE.md']);
     expect(s.err()).toEqual([
@@ -345,29 +346,29 @@ describe('install: again', () => {
     ]);
   }, E2E_TIMEOUT);
 
-  test('CLAUDE.md: the text outside the markers stays byte for byte, on append and on replace', () => {
+  test('CLAUDE.md: the text outside the markers stays byte for byte, on append and on replace', async () => {
     const s = setup();
     const head = '# Acme\r\n\r\nOur own rules.\r\n';
     s.putRepo('CLAUDE.md', head);
-    expect(s.run(['--claude'])).toBe(0);
+    expect(await s.run(['--claude'])).toBe(0);
     expect(s.read('CLAUDE.md')).toBe(`${head}\n${BLOCK_DEV}`);
 
     const tail = '\r\n## After the block\r\nStill ours.\r\n';
     s.putRepo('CLAUDE.md', `${s.read('CLAUDE.md')}${tail}`);
-    expect(s.run(['--claude', '--superpowers', 'yes'])).toBe(0);
+    expect(await s.run(['--claude', '--superpowers', 'yes'])).toBe(0);
     expect(s.read('CLAUDE.md')).toBe(`${head}\n${BLOCK_NO_DEV}${tail}`);
     expect(s.out()).toContain('update    CLAUDE.md');
     expect(s.out()).toContain('claude: Superpowers not found, overridden by --superpowers yes; detent-dev-cycle line in CLAUDE.md: no');
   }, E2E_TIMEOUT);
 
-  test('a skill the manifest records and the package no longer ships: kept, and named as stale', () => {
+  test('a skill the manifest records and the package no longer ships: kept, and named as stale', async () => {
     const s = setup();
-    expect(s.run(['--claude'])).toBe(0);
+    expect(await s.run(['--claude'])).toBe(0);
     s.putRepo('.claude/skills/detent-old/SKILL.md', 'old\n');
     const manifest = JSON.parse(s.read('.detent/manifest.json')) as { files: Record<string, unknown> };
     manifest.files['.claude/skills/detent-old/SKILL.md'] = { sha256: sha('old\n'), version: '0.0.9' };
     s.putRepo('.detent/manifest.json', `${JSON.stringify(manifest, null, 2)}\n`);
-    expect(s.run(['--claude'])).toBe(0);
+    expect(await s.run(['--claude'])).toBe(0);
     expect(s.read('.claude/skills/detent-old/SKILL.md')).toBe('old\n');
     expect(s.out()).toEqual([
       ...[...CLAUDE_SKILLS, 'CLAUDE.md', 'detent.json', '.gitignore'].map((p) => `unchanged ${p}`),
@@ -379,34 +380,34 @@ describe('install: again', () => {
 });
 
 describe('install: Superpowers, per target', () => {
-  test('enabled for Claude in ~/.claude/settings.json: no dev-cycle line in CLAUDE.md only', () => {
+  test('enabled for Claude in ~/.claude/settings.json: no dev-cycle line in CLAUDE.md only', async () => {
     const s = setup();
     s.putHome('.claude/settings.json', '{ "enabledPlugins": { "superpowers@claude-plugins-official": true } }\n');
-    expect(s.run([])).toBe(0);
+    expect(await s.run([])).toBe(6);
     expect(s.read('CLAUDE.md')).toBe(BLOCK_NO_DEV);
     expect(s.read('AGENTS.md')).toBe(AGENTS_BLOCK_DEV);
-    expect(s.out().slice(-2)).toEqual([
+    expect(s.out().slice(-3, -1)).toEqual([
       'claude: Superpowers found (~/.claude/settings.json: enabledPlugins["superpowers@claude-plugins-official"]); detent-dev-cycle line in CLAUDE.md: no',
       'agents: Superpowers not found; detent-dev-cycle line in AGENTS.md: yes',
     ]);
   }, E2E_TIMEOUT);
 
-  test('in the Codex plugin cache: no dev-cycle line in AGENTS.md only', () => {
+  test('in the Codex plugin cache: no dev-cycle line in AGENTS.md only', async () => {
     const s = setup();
     mkdirSync(join(s.home, '.codex', 'plugins', 'cache', 'x', 'superpowers', '7.0.1'), { recursive: true });
-    expect(s.run([])).toBe(0);
+    expect(await s.run([])).toBe(6);
     expect(s.read('CLAUDE.md')).toBe(BLOCK_DEV);
     expect(s.read('AGENTS.md')).toBe(AGENTS_BLOCK_NO_DEV);
-    expect(s.out().slice(-2)).toEqual([
+    expect(s.out().slice(-3, -1)).toEqual([
       'claude: Superpowers not found; detent-dev-cycle line in CLAUDE.md: yes',
       'agents: Superpowers found (~/.codex/plugins/cache/x/superpowers/); detent-dev-cycle line in AGENTS.md: no',
     ]);
   }, E2E_TIMEOUT);
 
-  test('--superpowers no overrides a finding', () => {
+  test('--superpowers no overrides a finding', async () => {
     const s = setup();
     s.putHome('.claude/settings.json', '{ "enabledPlugins": { "superpowers@m": true } }\n');
-    expect(s.run(['--claude', '--superpowers', 'no'])).toBe(0);
+    expect(await s.run(['--claude', '--superpowers', 'no'])).toBe(0);
     expect(s.read('CLAUDE.md')).toBe(BLOCK_DEV);
     expect(s.out().at(-1)).toBe('claude: Superpowers found (~/.claude/settings.json: enabledPlugins["superpowers@m"]), overridden by --superpowers no; detent-dev-cycle line in CLAUDE.md: yes');
   }, E2E_TIMEOUT);
@@ -415,18 +416,18 @@ describe('install: Superpowers, per target', () => {
 describe('install: the detent plugin enabled in the project', () => {
   const WARNING = 'install: warning: the detent plugin is enabled in .claude/settings.json; with the skills copied into .claude/skills/ as well, Claude sees each skill twice (detent:design-spec and detent-design-spec)';
 
-  test('a Claude install warns about duplicates and still installs', () => {
+  test('a Claude install warns about duplicates and still installs', async () => {
     const s = setup();
     s.putRepo('.claude/settings.json', '{ "enabledPlugins": { "detent@x": true } }\n');
-    expect(s.run(['--claude'])).toBe(0);
+    expect(await s.run(['--claude'])).toBe(0);
     expect(s.err()).toEqual([WARNING]);
     expect(s.read('CLAUDE.md')).toBe(BLOCK_DEV);
   }, E2E_TIMEOUT);
 
-  test('an --agents install copies nothing into .claude/ and does not warn', () => {
+  test('an --agents install copies nothing into .claude/ and does not warn', async () => {
     const s = setup();
     s.putRepo('.claude/settings.json', '{ "enabledPlugins": { "detent@x": true } }\n');
-    expect(s.run(['--agents'])).toBe(0);
+    expect(await s.run(['--agents'])).toBe(6);
     expect(s.err()).toEqual([]);
     expect(s.tree()).toEqual([...AGENTS_SKILLS, '.claude/settings.json', '.detent/manifest.json', '.gitignore', 'AGENTS.md', 'detent.json']);
   }, E2E_TIMEOUT);
@@ -435,66 +436,167 @@ describe('install: the detent plugin enabled in the project', () => {
 // Links are made with what Windows allows without admin rights: a hard link for a file, a
 // junction for a directory (the type is ignored on POSIX, where it is a plain symlink).
 describe('install: target paths that are one thing on disk', () => {
-  test('CLAUDE.md hard-linked to AGENTS.md: exit 2, nothing written', () => {
+  test('CLAUDE.md hard-linked to AGENTS.md: exit 2, nothing written', async () => {
     const s = setup();
     s.putRepo('AGENTS.md', '# shared\n');
     linkSync(join(s.repo, 'AGENTS.md'), join(s.repo, 'CLAUDE.md'));
     const before = s.snapshot();
-    expect(s.run([])).toBe(2);
+    expect(await s.run([])).toBe(2);
     expect(s.err()).toEqual(['install: CLAUDE.md and AGENTS.md are the same on disk (a link); install one target: --claude or --agents']);
     expect(s.snapshot()).toEqual(before);
   }, E2E_TIMEOUT);
 
-  test('.claude/skills linked to .agents/skills: exit 2, nothing written', () => {
+  test('.claude/skills linked to .agents/skills: exit 2, nothing written', async () => {
     const s = setup();
     s.putRepo('.agents/skills/mine/SKILL.md', 'mine\n');
     mkdirSync(join(s.repo, '.claude'));
     symlinkSync(join(s.repo, '.agents', 'skills'), join(s.repo, '.claude', 'skills'), 'junction');
-    expect(s.run([])).toBe(2);
+    expect(await s.run([])).toBe(2);
     expect(s.err()).toEqual(['install: .claude/skills and .agents/skills are the same on disk (a link); install one target: --claude or --agents']);
     expect(s.tree()).toEqual(['.agents/skills/mine/SKILL.md', '.claude/skills']); // tree() lists a link, it does not follow it
   }, E2E_TIMEOUT);
 
-  test('one target alone is not checked for aliases: the link is that target\'s own business', () => {
+  test('one target alone is not checked for aliases: the link is that target\'s own business', async () => {
     const s = setup();
     s.putRepo('AGENTS.md', '# shared\n');
     linkSync(join(s.repo, 'AGENTS.md'), join(s.repo, 'CLAUDE.md'));
-    expect(s.run(['--claude'])).toBe(0);
+    expect(await s.run(['--claude'])).toBe(0);
     expect(s.read('AGENTS.md')).toBe(s.read('CLAUDE.md'));
   }, E2E_TIMEOUT);
 });
 
 describe('install: a Superpowers skill linked into .agents/skills', () => {
-  test('a linked using-superpowers directory counts as found', () => {
+  test('a linked using-superpowers directory counts as found', async () => {
     const s = setup();
     s.putHome('superpowers/skills/using-superpowers/SKILL.md', 'sp\n');
     mkdirSync(join(s.repo, '.agents', 'skills'), { recursive: true });
     symlinkSync(join(s.home, 'superpowers', 'skills', 'using-superpowers'), join(s.repo, '.agents', 'skills', 'using-superpowers'), 'junction');
-    expect(s.run(['--agents', '--dry-run'])).toBe(0);
+    expect(await s.run(['--agents', '--dry-run'])).toBe(0);
     expect(s.out()).toContain('dry-run: agents: Superpowers found (.agents/skills/using-superpowers/); detent-dev-cycle line in AGENTS.md: no');
   }, E2E_TIMEOUT);
 });
 
 describe('install: errors (exit 2, nothing written)', () => {
-  test('not inside a git repository', () => {
+  test('not inside a git repository', async () => {
     const s = setup();
-    expect(s.run([], s.plain)).toBe(2);
+    expect(await s.run([], s.plain)).toBe(2);
     expect(s.err()).toEqual(['install: not inside a git repository (git rev-parse --show-toplevel: fatal: not a git repository (or any of the parent directories): .git)']);
     expect(readdirSync(s.plain)).toEqual([]);
   }, E2E_TIMEOUT);
 
-  test('a broken manifest', () => {
+  test('a broken manifest', async () => {
     const s = setup();
     s.putRepo('.detent/manifest.json', '{ "detentVersion": 1 }\n');
-    expect(s.run([])).toBe(2);
+    expect(await s.run([])).toBe(2);
     expect(s.err()).toEqual(['install: .detent/manifest.json: "detentVersion" must be a string']);
     expect(s.tree()).toEqual(['.detent/manifest.json']);
   }, E2E_TIMEOUT);
 
-  test('a bad argument', () => {
+  test('a bad argument', async () => {
     const s = setup();
-    expect(s.run(['--superpowers', 'maybe'])).toBe(2);
-    expect(s.err()).toEqual(['install: unknown --superpowers value "maybe" (expected yes|no)\nUsage: npx -y @ysilvestrov/detent install [--claude] [--agents] [--dry-run] [--superpowers yes|no]']);
+    expect(await s.run(['--superpowers', 'maybe'])).toBe(2);
+    expect(s.err()).toEqual([`install: unknown --superpowers value "maybe" (expected yes|no)\n${USAGE}`]);
     expect(s.tree()).toEqual([]);
+  }, E2E_TIMEOUT);
+});
+
+
+describe('install: explicit hosts and incomplete Codex setup', () => {
+  test('noninteractive defaults deliver everything without selecting a host from PATH', async () => {
+    const s = setup();
+    s.putHome('bin/codex.exe', 'not executable');
+    s.env.PATH = `${join(s.home, 'bin')}${process.platform === 'win32' ? ';' : ':'}${s.env.PATH}`;
+    expect(await s.run([])).toBe(6);
+    expect(s.tree()).toEqual(FULL_TREE);
+    expect(s.out().join('\n')).toContain('no host selected');
+    expect(s.out().join('\n')).not.toMatch(/configured|ready|proposal saved/i);
+    const before = s.snapshot();
+    expect(await s.run([])).toBe(6);
+    expect(s.snapshot()).toEqual(before);
+  }, E2E_TIMEOUT);
+  test('explicit agy delivers shared instructions with legacy command and manual setup', async () => {
+    const s = setup();
+    expect(await s.run(['--agents', '--hosts', 'agy'])).toBe(0);
+    expect(s.read('.agents/skills/detent-cross-review/SKILL.md')).toContain('npx -y @ysilvestrov/detent cross-review --author <id>');
+    expect(s.out().join('\n')).toContain('manual');
+    expect(s.tree()).not.toContain('CLAUDE.md');
+  }, E2E_TIMEOUT);
+  test.each(['codex-cli', 'codex-desktop'])('explicit %s and skip deliver files but do not configure permission', async (host) => {
+    const s = setup();
+    expect(await s.run(['--agents', '--hosts', host, '--permissions', 'skip'])).toBe(6);
+    expect(s.tree()).toEqual([...AGENTS_SKILLS, '.detent/manifest.json', '.gitignore', 'AGENTS.md', 'detent.json']);
+    expect(s.out().join('\n')).toContain('permission setup incomplete');
+    expect(s.out().join('\n')).not.toMatch(/configured|ready|proposal saved/i);
+  });
+  test('Codex requested independently of Claude-only delivery still returns incomplete', async () => {
+    const s = setup();
+    expect(await s.run(['--claude', '--hosts', 'codex-cli'])).toBe(6);
+    expect(s.tree()).toEqual([...CLAUDE_SKILLS, '.detent/manifest.json', '.gitignore', 'CLAUDE.md', 'detent.json']);
+  }, E2E_TIMEOUT);
+  test('chooser selection does not grant permission; EOF delivers files without a host', async () => {
+    const s = setup();
+    let calls = 0;
+    expect(await s.run([], s.repo, async () => { calls++; return ['codex-desktop']; })).toBe(6);
+    expect(calls).toBe(1);
+    expect(s.out().join('\n')).toContain('permission setup incomplete');
+    expect(s.tree()).toEqual(FULL_TREE);
+    expect(await s.run([], s.repo, async () => null)).toBe(6);
+    expect(s.out().join('\n')).toContain('no host selected');
+  }, E2E_TIMEOUT);
+  test('explicit hosts and Claude-only never ask the chooser', async () => {
+    const s = setup();
+    const choose = async (): Promise<never> => { throw new Error('unexpected chooser'); };
+    expect(await s.run(['--claude'], s.repo, choose)).toBe(0);
+    expect(await s.run(['--agents', '--hosts', 'agy'], s.repo, choose)).toBe(0);
+  }, E2E_TIMEOUT);
+  test('help and dry-run never ask, lock, propose, or write', async () => {
+    const s = setup();
+    const choose = async (): Promise<never> => { throw new Error('unexpected chooser'); };
+    expect(await s.run(['--help'], s.plain, choose)).toBe(0);
+    expect(s.out()).toEqual([USAGE]);
+    expect(await s.run(['--hosts', 'codex-cli', '--dry-run'], s.repo, choose)).toBe(0);
+    expect(s.tree()).toEqual([]);
+  }, E2E_TIMEOUT);
+  test.each([['--hosts', 'claude'], ['--hosts', 'agy,'], ['--permissions', 'no'], ['--permissions', 'apply']])('usage fails before Git and writes: %j', async (...args) => {
+    const s = setup();
+    expect(await s.run(args, s.plain)).toBe(2);
+    expect(s.err().join('\n')).not.toContain('git rev-parse');
+    expect(readdirSync(s.plain)).toEqual([]);
+    expect(s.tree()).toEqual([]);
+  });
+  test('tracked Codex config conflicts before delivery for intended configuration', async () => {
+    const s = setup();
+    s.putRepo('.codex/config.toml', '# tracked config\n');
+    const added = spawnSync('git', ['add', '--', '.codex/config.toml'], { cwd: s.repo, env: s.env, encoding: 'utf8' });
+    expect(added.status).toBe(0);
+    const before = s.snapshot();
+    expect(await s.run(['--hosts', 'codex-cli'])).toBe(4);
+    expect(s.snapshot()).toEqual(before);
+    expect(s.err().join('\n')).toContain('tracked');
+    expect(await s.run(['--hosts', 'codex-desktop', '--permissions', 'apply', '--proposal', 'missing.json', '--expect-hash', 'a'.repeat(64)])).toBe(4);
+    expect(s.snapshot()).toEqual(before);
+  }, E2E_TIMEOUT);
+  test.each([[], ['--hosts', 'agy'], ['--hosts', 'codex-cli', '--permissions', 'skip']])('tracked config is untouched when no config change is intended: %j', async (...args) => {
+    const s = setup();
+    s.putRepo('.codex/config.toml', '# tracked config\n');
+    expect(spawnSync('git', ['add', '--', '.codex/config.toml'], { cwd: s.repo, env: s.env }).status).toBe(0);
+    expect(await s.run(args)).toBe(args.some((arg) => arg === 'agy') ? 0 : 6);
+    expect(s.read('.codex/config.toml')).toBe('# tracked config\n');
+    expect(s.tree()).toContain('AGENTS.md');
+  });
+  test('apply is unavailable before any delivery or partial proposal operation', async () => {
+    const s = setup();
+    s.putRepo('proposal.json', '{}\n');
+    const before = s.snapshot();
+    expect(await s.run(['--hosts', 'codex-cli', '--permissions', 'apply', '--proposal', 'proposal.json', '--expect-hash', 'a'.repeat(64)])).toBe(6);
+    expect(s.snapshot()).toEqual(before);
+    expect(s.err().join('\n')).toContain('nothing written');
+  }, E2E_TIMEOUT);
+  test('delivery conflict remains exit 4 without partial writes or a prompt', async () => {
+    const s = setup();
+    s.putRepo('.agents/skills/detent-pr-slicing/SKILL.md', 'own change\n');
+    const before = s.snapshot();
+    expect(await s.run([], s.repo, async () => { throw new Error('unexpected chooser'); })).toBe(4);
+    expect(s.snapshot()).toEqual(before);
   }, E2E_TIMEOUT);
 });
