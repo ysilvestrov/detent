@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { closeSync, cpSync, ftruncateSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { afterEach, expect, test, vi } from 'vitest';
 import * as gitProcess from '../mcp/git-process.js';
 import { gitEnvironment } from '../mcp/registration.js';
@@ -119,6 +119,22 @@ test('rejects a linked checkout pointer through a metadata junction', async () =
   symlinkSync(gitDir, alias, 'junction');
   pointGitFile(f.linked, alias);
   await expect(inspectCheckout(f.linked, gitExecutable)).rejects.toThrow(/native canonical/i);
+});
+
+test('rejects a linked commondir pointer through a metadata junction', async () => {
+  const f = fixture();
+  const gitDir = git(f.linked, 'rev-parse', '--absolute-git-dir').trim();
+  const alias = join(f.base, 'common metadata alias');
+  symlinkSync(f.common, alias, 'junction');
+  writeFileSync(join(gitDir, 'commondir'), `${relative(gitDir, alias)}\n`);
+  await expect(inspectCheckout(f.linked, gitExecutable)).rejects.toThrow(/commondir pointer.*native canonical/i);
+});
+
+test('rejects a hard-linked commondir file even when its Git metadata target is canonical', async () => {
+  const f = fixture();
+  const gitDir = git(f.linked, 'rev-parse', '--absolute-git-dir').trim();
+  linkSync(join(gitDir, 'commondir'), join(f.base, 'commondir-alias'));
+  await expect(inspectCheckout(f.linked, gitExecutable)).rejects.toThrow(/commondir.*regular single-link/i);
 });
 
 test('accepts a relative .git pointer to the same canonical separate metadata', async () => {

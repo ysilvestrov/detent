@@ -23,18 +23,23 @@ function contains(parent: string, path: string): boolean {
 
 const gitPathSpelling = (path: string): string => process.platform === 'win32' ? path.replaceAll('/', '\\') : path;
 
+function checkMetadataPointer(directory: string, contents: string, expected: string, label: string): void {
+  const pointer = gitPathSpelling(contents.replace(/[\r\n]+$/, ''));
+  const absolutePointer = isAbsolute(pointer);
+  if (pointer === '' || (!absolutePointer && parse(pointer).root)) throw new Error(`invalid ${label}`);
+  const absolute = absolutePointer ? pointer : resolve(directory, pointer);
+  // Git can report the resolved target and hide the original alias in the pointer.
+  if (nativePath(absolute, label) !== expected) throw new Error(`${label} points outside the verified metadata directory`);
+  if (!absolutePointer && realpathSync.native(`${directory}${directory.endsWith(sep) ? '' : sep}${pointer}`) !== absolute) {
+    throw new Error(`${label} must be a native canonical path`);
+  }
+}
+
 function checkGitFile(root: string, expected: string): void {
   const contents = readFileSync(join(root, '.git'), 'utf8');
   const prefix = 'gitdir: ';
   if (!contents.startsWith(prefix)) throw new Error('invalid .git file pointer');
-  const pointer = gitPathSpelling(contents.slice(prefix.length).replace(/[\r\n]+$/, ''));
-  if (pointer === '' || (!isAbsolute(pointer) && parse(pointer).root)) throw new Error('invalid .git file pointer');
-  const absolute = isAbsolute(pointer) ? pointer : resolve(root, pointer);
-  // Git can report the resolved target and hide the original alias in the pointer.
-  if (nativePath(absolute, '.git file pointer') !== expected) throw new Error('.git file points outside the verified metadata directory');
-  if (!isAbsolute(pointer) && realpathSync.native(`${root}${root.endsWith(sep) ? '' : sep}${pointer}`) !== absolute) {
-    throw new Error('.git file pointer must be a native canonical path');
-  }
+  checkMetadataPointer(root, contents.slice(prefix.length), expected, '.git file pointer');
 }
 
 function mainListEntry(mainRoot: string, common: string): string {
@@ -92,6 +97,10 @@ export async function inspectCheckout(cwd: string, gitExecutable: string, knownM
     const stat = lstatSync(dotGit);
     if (!stat.isFile() || stat.nlink !== 1) throw new Error('linked .git must be a canonical regular single-link file');
     checkGitFile(root, gitDir);
+    const commonFile = nativePath(join(gitDir, 'commondir'), 'linked Git commondir file');
+    const commonStat = lstatSync(commonFile);
+    if (!commonStat.isFile() || commonStat.nlink !== 1) throw new Error('linked Git commondir must be a canonical regular single-link file');
+    checkMetadataPointer(gitDir, readFileSync(commonFile, 'utf8'), common, 'linked Git commondir pointer');
   }
   if (contains(root, gitExecutable) || contains(mainRoot, gitExecutable)) throw new Error('Git executable is inside a checkout');
   const after = commonIdentity(common);
