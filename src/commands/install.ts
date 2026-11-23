@@ -5,14 +5,14 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { TARGETS, parseInstallArgs, type Target } from '../install/args.js';
+import { INSTALL_HOSTS, TARGETS, parseInstallArgs, type InstallHost, type Target } from '../install/args.js';
 import { MANIFEST_PATH } from '../install/manifest.js';
 import { DETENT_JSON_PATH, GITIGNORE_PATH, planInstall, plannedPaths, type Action } from '../install/plan.js';
 import { detectSuperpowers, detentPluginEnabled, type SuperpowersFinding } from '../install/superpowers.js';
 
-export const EXIT = { ok: 0, usage: 2, conflict: 4 } as const;
+export const EXIT = { ok: 0, usage: 2, conflict: 4, incomplete: 6 } as const;
 
-export const USAGE = 'Usage: npx -y @ysilvestrov/detent install [--claude] [--agents] [--dry-run] [--superpowers yes|no]';
+export const USAGE = 'Usage: npx -y @ysilvestrov/detent install [--claude] [--agents] [--dry-run] [--superpowers yes|no] [--hosts codex-cli,codex-desktop,agy] [--permissions ask|apply|skip] [--proposal <path> --expect-hash <64 lowercase hex>]';
 
 type Env = Readonly<Record<string, string | undefined>>;
 
@@ -22,6 +22,7 @@ export interface InstallIo {
   home: string; // the user's home: `~/.claude/settings.json`, `~/.codex/plugins/cache/`
   out: (line: string) => void; // the plan and the findings
   err: (line: string) => void; // conflicts, warnings and errors
+  chooseHosts?: () => Promise<readonly InstallHost[] | null>;
 }
 
 const BLOCK_FILE: Readonly<Record<Target, string>> = { claude: 'CLAUDE.md', agents: 'AGENTS.md' };
@@ -101,12 +102,16 @@ function describeFinding(finding: SuperpowersFinding): string {
   return `Superpowers ${finding.found ? 'found' : 'not found'}${where}`;
 }
 
-export function install(argv: readonly string[], io: InstallIo): number {
+export async function install(argv: readonly string[], io: InstallIo): Promise<number> {
   const fail = (code: number, message: string): number => {
     io.err(`install: ${message}`);
     return code;
   };
 
+  if (argv.length === 1 && argv[0] === '--help') {
+    io.out(USAGE);
+    return EXIT.ok;
+  }
   const parsed = parseInstallArgs(argv);
   if (!parsed.ok) return fail(EXIT.usage, `${parsed.error}\n${USAGE}`);
   const opts = parsed.opts;
@@ -194,6 +199,32 @@ export function install(argv: readonly string[], io: InstallIo): number {
     return EXIT.ok;
   }
 
+  // A host choice describes the intended consumer, never consent to a native grant.
+  let hosts: readonly InstallHost[] = opts.hosts ?? [];
+  if (opts.hosts === undefined && opts.targets.includes('agents') && io.chooseHosts !== undefined && opts.permissions !== 'apply') {
+    try {
+      const chosen = await io.chooseHosts();
+      if (chosen?.some((host) => !INSTALL_HOSTS.includes(host))) return fail(EXIT.usage, 'unknown host selection; nothing written');
+      hosts = INSTALL_HOSTS.filter((host) => chosen?.includes(host));
+    } catch (error) {
+      return fail(EXIT.usage, `host selection failed; nothing written: ${messageOf(error)}`);
+    }
+  }
+  const codexRequested = hosts.some((host) => host === 'codex-cli' || host === 'codex-desktop');
+  if (codexRequested && opts.permissions !== 'skip') {
+    // Use the exact checkout's index, with a literal pathspec. Do not change the index.
+    const tracked = spawnSync('git', ['--literal-pathspecs', 'ls-files', '--error-unmatch', '--', '.codex/config.toml'], {
+      cwd: root, env: { ...io.env }, encoding: 'utf8', windowsHide: true,
+    });
+    if (tracked.error || (tracked.status !== 0 && tracked.status !== 1)) {
+      return fail(EXIT.conflict, 'cannot verify whether .codex/config.toml is tracked; nothing written');
+    }
+    if (tracked.status === 0) return fail(EXIT.conflict, '.codex/config.toml is tracked; nothing written');
+  }
+  // The later transaction must validate and apply the entire reviewed proposal. Ordinary
+  // delivery cannot apply any part of it, or receive its privileged write scope.
+  if (opts.permissions === 'apply') return fail(EXIT.incomplete, 'permission proposal apply is unavailable; nothing written');
+
   // In plan order, so the manifest goes last.
   const writes = plan.actions.filter((a): a is Extract<Action, { content: string }> => a.kind === 'create' || a.kind === 'update');
   for (const a of writes) {
@@ -204,6 +235,15 @@ export function install(argv: readonly string[], io: InstallIo): number {
     } catch (error) {
       return fail(EXIT.usage, `writing ${a.path} failed: ${messageOf(error)}`);
     }
+  }
+  if (hosts.includes('agy')) io.out('agy: use npx -y @ysilvestrov/detent cross-review --author <id>; manual host setup');
+  if (codexRequested) {
+    io.out(`${hosts.filter((host) => host !== 'agy').join(',')}: files delivered; permission setup incomplete; runtime and live review unverified`);
+    return EXIT.incomplete;
+  }
+  if (opts.targets.includes('agents') && hosts.length === 0) {
+    io.out('agents: files delivered; no host selected; permission setup incomplete; runtime and live review unverified');
+    return EXIT.incomplete;
   }
   return EXIT.ok;
 }

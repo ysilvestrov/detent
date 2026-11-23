@@ -176,11 +176,19 @@ const exportsCheck = run(process.execPath, ['exports-check.mjs'], consumer, dete
 if (exportsCheck.status !== 0 || exportsCheck.stdout.trim() !== 'function') fail("import('@ysilvestrov/detent/pr-review') does not give verifyAll as a function", exportsCheck);
 console.log('smoke: ok: @ysilvestrov/detent/pr-review exports verifyAll');
 
-const install = ['install', '--claude', '--agents'];
+const install = ['install'];
+// Merely finding Codex in PATH must never select a host or run it.
+const fakeBin = join(base, 'fake-bin');
+mkdirSync(fakeBin);
+for (const executable of ['codex', 'codex.exe']) writeFileSync(join(fakeBin, executable), 'unexpected Codex invocation\n', { mode: 0o755 });
+const pathKeys = Object.keys(detentEnv).filter((name) => name.toLowerCase() === 'path');
+const inheritedPath = detentEnv[pathKeys[0] ?? 'PATH'] ?? '';
+for (const name of pathKeys) delete detentEnv[name];
+detentEnv.PATH = `${fakeBin}${process.platform === 'win32' ? ';' : ':'}${inheritedPath}`;
 detent([...install, '--dry-run'], { code: 0, stdout: (out) => out.includes('nothing written') });
 if (existsSync(join(consumer, 'CLAUDE.md'))) fail('install --dry-run wrote CLAUDE.md');
 
-detent(install, { code: 0 });
+detent(install, { code: 6, stdout: (out) => out.includes('no host selected') && !out.includes('Choose hosts') });
 for (const path of ['CLAUDE.md', 'AGENTS.md', 'detent.json', '.detent/manifest.json']) requireFile(consumer, path, 'install');
 for (const file of filesUnder(join(root, 'skills'))) {
   const [name, ...rest] = file.split('/');
@@ -188,6 +196,65 @@ for (const file of filesUnder(join(root, 'skills'))) {
 }
 console.log('smoke: ok: install wrote the blocks and every skill file');
 
-detent(install, { code: 0, stdout: (out) => !/^(create|update)\b/m.test(out) });
+detent(install, { code: 6, stdout: (out) => !/^(create|update)\b/m.test(out) });
+
+// Host selection and permission status use the same packed binary as ordinary installs.
+const manifest = JSON.parse(readFileSync(join(consumer, '.detent', 'manifest.json'), 'utf8'));
+if (Object.keys(manifest.files).length !== filesUnder(join(root, 'skills')).length * 2
+  || Object.keys(manifest.blocks).join(',') !== 'AGENTS.md,CLAUDE.md') fail('install: incomplete manifest');
+detent(['install', '--agents', '--hosts', 'agy'], { code: 0, stdout: (out) => out.includes('manual') });
+const deliveredReview = readFileSync(join(consumer, '.agents', 'skills', 'detent-cross-review', 'SKILL.md'), 'utf8');
+if (!deliveredReview.includes('npx -y @ysilvestrov/detent cross-review --author <id>')) fail('Antigravity legacy command missing');
+detent(['install', '--claude'], { code: 0, stdout: (out) => !out.includes('permission setup incomplete') });
+detent(['install', '--agents', '--hosts', 'codex-cli', '--permissions', 'skip'], { code: 6 });
+
+// Exercise the packed CLI's readline path with terminal-capable streams, including
+// immediate EOF. The preload marks these controlled pipes as terminal streams.
+const terminalPreload = join(base, 'terminal.cjs');
+writeFileSync(terminalPreload, `
+Object.defineProperty(process.stdin, 'isTTY', { value: true });
+Object.defineProperty(process.stdout, 'isTTY', { value: true });
+const rawModeCalls = [];
+process.stdin.setRawMode = function (enabled) {
+  rawModeCalls.push(enabled);
+  return this;
+};
+process.on('exit', () => process.stderr.write('terminal: raw-mode calls ' + JSON.stringify(rawModeCalls) + '\\n'));
+`);
+function terminalInstall(input, expectedCode, expectedOutput) {
+  const result = spawnSync(process.execPath, ['--require', terminalPreload, join(installed, 'dist', 'cli.js'), 'install'], {
+    cwd: consumer, env: detentEnv, encoding: 'utf8', input, timeout: 10_000, windowsHide: true,
+  });
+  const keptCookedInput = result.stderr.includes('terminal: raw-mode calls []');
+  if (result.error || result.status !== expectedCode || !result.stdout.includes('Choose hosts') || !result.stdout.includes(expectedOutput) || !keptCookedInput) {
+    fail('terminal host selection or EOF did not complete correctly', result);
+  }
+}
+terminalInstall('', 6, 'no host selected');
+terminalInstall('\n', 6, 'no host selected');
+terminalInstall('codex-cli\n', 6, 'permission setup incomplete');
+terminalInstall('agy\n', 0, 'manual host setup');
+
+const claudeOnlyRepo = join(base, 'claude-only-repo');
+mkdirSync(claudeOnlyRepo);
+step('git', ['init', '-q'], claudeOnlyRepo);
+detent(['install', '--claude', '--hosts', 'codex-desktop', '--permissions', 'skip'], { code: 6, cwd: claudeOnlyRepo });
+if (existsSync(join(claudeOnlyRepo, 'AGENTS.md')) || existsSync(join(claudeOnlyRepo, '.agents'))) fail('explicit Codex host changed Claude-only targets');
+requireFile(claudeOnlyRepo, 'CLAUDE.md', 'Claude-only Codex request');
+
+// A tracked config blocks intended configuration before ordinary delivery, while
+// skip and Antigravity do not intend a Codex config change.
+mkdirSync(join(claudeOnlyRepo, '.codex'));
+writeFileSync(join(claudeOnlyRepo, '.codex', 'config.toml'), '# tracked\n');
+step('git', ['add', '--', '.codex/config.toml'], claudeOnlyRepo);
+detent(['install', '--agents', '--hosts', 'codex-cli'], { code: 4, cwd: claudeOnlyRepo, stderr: (out) => out.includes('tracked') && out.includes('nothing written') });
+if (existsSync(join(claudeOnlyRepo, 'AGENTS.md'))) fail('tracked config conflict partially delivered files');
+detent(['install', '--agents', '--hosts', 'codex-cli', '--permissions', 'apply', '--proposal', 'missing.json', '--expect-hash', 'a'.repeat(64)], { code: 4, cwd: claudeOnlyRepo });
+detent(['install', '--agents', '--permissions', 'apply', '--proposal', 'missing.json', '--expect-hash', 'a'.repeat(64)], { code: 6, cwd: claudeOnlyRepo, stderr: (out) => out.includes('nothing written') });
+if (existsSync(join(claudeOnlyRepo, 'AGENTS.md'))) fail('unavailable apply partially delivered files');
+const beforeConflict = readFileSync(join(consumer, 'CLAUDE.md'), 'utf8');
+writeFileSync(join(consumer, '.agents', 'skills', 'detent-pr-slicing', 'SKILL.md'), 'local change\n');
+detent(['install'], { code: 4, stderr: (out) => out.includes('nothing written') });
+if (readFileSync(join(consumer, 'CLAUDE.md'), 'utf8') !== beforeConflict) fail('conflict partially wrote Claude instructions');
 
 console.log(`smoke: passed. Left behind, remove by hand: ${base}`);

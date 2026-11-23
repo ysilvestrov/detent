@@ -2,12 +2,14 @@
 // The `detent` command: a router over its subcommands.
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
+import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { crossReview, USAGE as CROSS_REVIEW_USAGE } from './commands/cross-review.js';
 import { install, USAGE as INSTALL_USAGE } from './commands/install.js';
 import { mcp, USAGE as MCP_USAGE } from './commands/mcp.js';
 import { prReview, USAGE as PR_REVIEW_USAGE } from './commands/pr-review.js';
 import { TIMEOUT_MS } from './review/cli-runner.js';
+import { parseInstallArgs, type InstallHost } from './install/args.js';
 
 const USAGE = `Usage: npx -y @ysilvestrov/detent <command>
 
@@ -34,6 +36,24 @@ const HELP_BY_COMMAND: Readonly<Record<string, string>> = {
 function version(): string {
   const pkg = fileURLToPath(new URL('../package.json', import.meta.url));
   return (JSON.parse(readFileSync(pkg, 'utf8')) as { version: string }).version;
+}
+
+async function chooseInstallHosts(): Promise<readonly InstallHost[] | null> {
+  const terminal = createInterface({ input: process.stdin, output: process.stdout, terminal: false });
+  try {
+    process.stdout.write('Choose hosts (codex-cli,codex-desktop,agy); comma-separated, or Enter to skip. This does not grant permission.\n> ');
+    const answer = await new Promise<string | null>((resolve) => {
+      terminal.once('line', (line) => resolve(line));
+      terminal.once('close', () => resolve(null));
+    });
+    if (answer === null) return null;
+    if (answer.trim() === '') return [];
+    const parsed = parseInstallArgs(['--hosts', answer.trim()]);
+    if (!parsed.ok) throw new Error(parsed.error);
+    return parsed.opts.hosts ?? [];
+  } finally {
+    terminal.close();
+  }
 }
 
 function main(argv: readonly string[]): number | Promise<number> {
@@ -67,6 +87,7 @@ function main(argv: readonly string[]): number | Promise<number> {
       cwd: process.cwd(),
       env: process.env,
       home: homedir(),
+      ...(process.stdin.isTTY && process.stdout.isTTY ? { chooseHosts: chooseInstallHosts } : {}),
       out: (line) => process.stdout.write(`${line}\n`),
       err: (line) => process.stderr.write(`${line}\n`),
     });
