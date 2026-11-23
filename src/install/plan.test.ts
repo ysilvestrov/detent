@@ -1,4 +1,5 @@
 import { describe, test, expect } from 'vitest';
+import { createHash } from 'node:crypto';
 import { planInstall, plannedPaths, type InstallInput, type InstallPlan, type Action } from './plan.js';
 
 const B = '<!-- detent:constitution v1 begin — edit outside these markers; `npx -y @ysilvestrov/detent install` rewrites this block -->';
@@ -135,6 +136,29 @@ const action = (p: InstallPlan, path: string) => ok(p).actions.find((a) => a.pat
 const manifestOf = (p: InstallPlan) => JSON.parse((action(p, '.detent/manifest.json') as { content: string }).content) as unknown;
 
 describe('planInstall — empty project', () => {
+  test('renders skills and constitution per target before their manifest hashes', () => {
+    const marked = '<!-- detent:run review begin -->\nCLI review\n<!-- detent:run review end -->\n';
+    const p = planInstall({ ...FRESH, sources: { skills: { 'cross-review/SKILL.md': marked }, constitution: marked } });
+    const claude = action(p, P.cX) as { content: string };
+    const agents = action(p, P.aX) as { content: string };
+    expect(claude.content).toBe(marked);
+    expect(agents.content).toContain('{author:"codex",kind:"code",base,head:"HEAD"}');
+    expect(agents.content).toContain('npx -y @ysilvestrov/detent cross-review --author <id> --spec <file>');
+    expect((action(p, 'AGENTS.md') as { content: string }).content).toContain('cross_review');
+    expect((action(p, 'CLAUDE.md') as { content: string }).content).toContain('CLI review');
+    const manifest = manifestOf(p) as { files: Record<string, unknown>; blocks: Record<string, unknown> };
+    const digest = (text: string) => createHash('sha256').update(text).digest('hex');
+    expect(manifest.files[P.aX]).toEqual(e(digest(agents.content)));
+    expect(manifest.blocks['AGENTS.md']).toEqual(e(digest(`${agents.content}\n${DEV}\n`)));
+  });
+  test('a broken marker in any shipped file returns an error without actions', () => {
+    expect(planInstall({ ...FRESH, targets: ['claude'], sources: {
+      skills: { 'alpha/SKILL.md': 'safe\n', 'cross-review/SKILL.md': '<!-- detent:run review begin -->\n' },
+      constitution: CONSTITUTION,
+    } })).toEqual({ ok: false, error: expect.stringContaining('detent:run') });
+    expect(planInstall({ ...FRESH, sources: { skills: {}, constitution: '<!-- detent:run unknown begin -->\n<!-- detent:run unknown end -->\n' } }))
+      .toEqual({ ok: false, error: expect.stringContaining('detent:run') });
+  });
   test('both targets, no Superpowers: every file is created, the manifest last', () => {
     expect(planInstall(FRESH)).toEqual({
       ok: true,

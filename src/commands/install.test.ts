@@ -51,6 +51,27 @@ const INNER_NO_DEV = `${CONSTITUTION}\n`;
 const BLOCK_DEV = `${BEGIN}\n${INNER_DEV}${END}\n`;
 const BLOCK_NO_DEV = `${BEGIN}\n${INNER_NO_DEV}${END}\n`;
 
+// Independently specified target fragment: the surrounding constitution must stay unchanged.
+const AGENTS_RULE = `6. **The reviewer is not the author.** Before a PR, and before a spec goes to the owner, a model
+   of another family reviews it. In Codex, use \`cross_review\` on server \`detent\`: spec arguments
+   \`{author:"codex",kind:"spec",path,revision:"HEAD"}\`; code arguments
+   \`{author:"codex",kind:"code",base,head:"HEAD"}\`, with base defaulting to \`baseBranch\` in \`detent.json\`.
+   Use requested refs unchanged in Codex MCP arguments: a requested spec commit goes in \`revision\`, and requested code refs go in \`base\` and \`head\`. Only unspecified revision/head default to \`HEAD\`; unspecified base defaults to \`baseBranch\` from \`detent.json\`. These examples are defaults, not fixed refs.
+   If unavailable, set up this checkout with \`detent install --agents --hosts codex-cli\` or
+   \`detent install --agents --hosts codex-desktop\` for this host and start a new session.
+   Take the marker and report from the completed response. No shell fallback or automatic paid
+   retry. In Antigravity, use \`npx -y @ysilvestrov/detent cross-review --author <id>\` (add
+   \`--spec <file>\` for a spec), --author agy on Gemini or --author claude on Claude.
+   The protocol is in \`detent-cross-review\`. CI's \`detent pr-review\` complements this review;
+   the rule of another family applies only to cross-review.\n`;
+const AGENTS_CONSTITUTION = CONSTITUTION.replace(
+  /(?<=<!-- detent:run constitution begin -->\n)[\s\S]*?(?=<!-- detent:run constitution end -->)/,
+  AGENTS_RULE,
+);
+const AGENTS_INNER_DEV = `${AGENTS_CONSTITUTION}\n\n${DEV}\n`;
+const AGENTS_BLOCK_DEV = `${BEGIN}\n${AGENTS_INNER_DEV}${END}\n`;
+const AGENTS_BLOCK_NO_DEV = `${BEGIN}\n${AGENTS_CONSTITUTION}\n${END}\n`;
+
 const sha = (text: string) => createHash('sha256').update(text, 'utf8').digest('hex');
 
 function setup() {
@@ -102,6 +123,52 @@ const NO_SUPERPOWERS = [
 ];
 
 describe('install: first install', () => {
+  test('delivers requested-ref precedence alongside the default Codex examples', () => {
+    const s = setup();
+    expect(s.run([])).toBe(0);
+    for (const path of [
+      '.agents/skills/detent-cross-review/SKILL.md',
+      '.agents/skills/detent-design-spec/SKILL.md',
+      '.agents/skills/detent-design-spec/spec-format.md',
+      'AGENTS.md',
+    ]) {
+      expect(s.read(path)).toContain('Use requested refs unchanged in Codex MCP arguments');
+      expect(s.read(path)).toContain('Only unspecified revision/head default to `HEAD`');
+      expect(s.read(path)).toContain('{author:"codex",kind:"spec",path,revision:"HEAD"}');
+    }
+    expect(s.read('.agents/skills/detent-cross-review/SKILL.md')).toContain('{author:"codex",kind:"code",base,head:"HEAD"}');
+    expect(s.read('.agents/skills/detent-cross-review/SKILL.md')).toContain('base defaults to `baseBranch` from `detent.json`');
+    expect(s.read('.claude/skills/detent-cross-review/SKILL.md')).toBe(packageFile('skills/cross-review/SKILL.md'));
+  }, E2E_TIMEOUT);
+  test('real delivered review instructions separate Codex MCP from Antigravity and Claude CLI', () => {
+    const s = setup();
+    expect(s.run([])).toBe(0);
+    const review = s.read('.agents/skills/detent-cross-review/SKILL.md');
+    expect(review).toContain('server `detent`');
+    expect(review).toContain('{author:"codex",kind:"spec",path,revision:"HEAD"}');
+    expect(review).toContain('{author:"codex",kind:"code",base,head:"HEAD"}');
+    expect(review).toContain('`baseBranch`');
+    expect(review).toContain('detent install --agents --hosts codex-cli');
+    expect(review).toContain('detent install --agents --hosts codex-desktop');
+    expect(review).toContain('No shell fallback');
+    expect(review).toContain('No automatic paid retry');
+    expect(review).toContain('completed response');
+    expect(review).toContain('npx -y @ysilvestrov/detent cross-review --author <id> --spec <file>');
+    expect(review).toContain('--author agy');
+    expect(review).toContain('<!-- detent:author begin -->\nIn Codex, declare author:"codex" in the MCP arguments below.\nIn Antigravity on a Gemini model, pass --author agy; on a Claude model, pass --author claude.');
+    expect(review).not.toContain(AGENTS_AUTHOR);
+    expect(review).not.toContain('cross-review --author codex');
+    expect(s.read('.agents/skills/detent-design-spec/SKILL.md')).toContain('{author:"codex",kind:"spec",path,revision:"HEAD"}');
+    expect(s.read('.agents/skills/detent-design-spec/spec-format.md')).toContain('completed response');
+    expect(s.read('AGENTS.md')).toContain('cross_review');
+    expect(s.read('CLAUDE.md')).toContain('npx -y @ysilvestrov/detent cross-review');
+    expect(s.read('.claude/skills/detent-cross-review/SKILL.md')).toBe(packageFile('skills/cross-review/SKILL.md'));
+    expect(s.read('.agents/skills/detent-pr-slicing/SKILL.md')).toBe(packageFile('skills/pr-slicing/SKILL.md'));
+    expect(s.read('.agents/skills/detent-dev-cycle/SKILL.md')).not.toContain('cross-review --spec');
+    for (const path of [...AGENTS_SKILLS, ...CLAUDE_SKILLS, 'AGENTS.md', 'CLAUDE.md']) {
+      expect(s.read(path)).not.toMatch(/npx detent\b/);
+    }
+  }, E2E_TIMEOUT);
   test('both targets: the file tree, the copied skills, both blocks, detent.json, .gitignore and the output', () => {
     const s = setup();
     expect(s.run([])).toBe(0);
@@ -110,12 +177,12 @@ describe('install: first install', () => {
     expect(s.out()).toEqual([...PLAN_ORDER.map((p) => `create    ${p}`), ...NO_SUPERPOWERS]);
 
     expect(CLAUDE_SKILLS.map((p) => s.read(p))).toEqual(SKILL_FILES.map((f) => packageFile(`skills/${f}`)));
-    expect(AGENTS_SKILLS.slice(1).map((p) => s.read(p))).toEqual(SKILL_FILES.slice(1).map((f) => packageFile(`skills/${f}`)));
+    expect(AGENTS_SKILLS.slice(3).map((p) => s.read(p))).toEqual(SKILL_FILES.slice(3).map((f) => packageFile(`skills/${f}`)));
     expect(s.read('.claude/skills/detent-cross-review/SKILL.md')).toContain(`<!-- detent:author begin -->\n${CLAUDE_AUTHOR}\n<!-- detent:author end -->`);
-    expect(s.read('.agents/skills/detent-cross-review/SKILL.md')).toBe(packageFile('skills/cross-review/SKILL.md').replace(CLAUDE_AUTHOR, AGENTS_AUTHOR));
+    expect(s.read('.agents/skills/detent-cross-review/SKILL.md')).toContain('In Codex, declare author:"codex" in the MCP arguments below.');
 
     expect(s.read('CLAUDE.md')).toBe(BLOCK_DEV);
-    expect(s.read('AGENTS.md')).toBe(BLOCK_DEV);
+    expect(s.read('AGENTS.md')).toBe(AGENTS_BLOCK_DEV);
     expect(s.read('detent.json')).toBe(DETENT_JSON);
     expect(s.read('.gitignore')).toBe('tmp\n');
   }, E2E_TIMEOUT);
@@ -128,7 +195,7 @@ describe('install: first install', () => {
     expect(Object.keys(manifest.files)).toEqual([...AGENTS_SKILLS, ...CLAUDE_SKILLS]);
     expect(Object.values(manifest.files)).toEqual([...AGENTS_SKILLS, ...CLAUDE_SKILLS].map((p) => ({ sha256: sha(s.read(p)), version: VERSION })));
     expect(manifest.blocks).toEqual({
-      'AGENTS.md': { sha256: sha(INNER_DEV), version: VERSION },
+      'AGENTS.md': { sha256: sha(AGENTS_INNER_DEV), version: VERSION },
       'CLAUDE.md': { sha256: sha(INNER_DEV), version: VERSION },
     });
   }, E2E_TIMEOUT);
@@ -160,6 +227,63 @@ describe('install: first install', () => {
 });
 
 describe('install: again', () => {
+  test('legacy manifest-owned shared instructions upgrade once, keeping foreign constitution bytes', () => {
+    const s = setup();
+    expect(s.run([])).toBe(0);
+    const legacy: Record<string, string> = {
+      '.agents/skills/detent-cross-review/SKILL.md': '# Cross-review\nYou are Codex: pass --author codex.\nnpx -y @ysilvestrov/detent cross-review --author <id>\n',
+      '.agents/skills/detent-design-spec/SKILL.md': '# Spec\nnpx -y @ysilvestrov/detent cross-review --spec <file>\n',
+      '.agents/skills/detent-design-spec/spec-format.md': '# Format\nSpec-review: from CLI stdout\n',
+    };
+    const manifest = JSON.parse(s.read('.detent/manifest.json')) as {
+      detentVersion: string; files: Record<string, { sha256: string; version: string }>;
+      blocks: Record<string, { sha256: string; version: string }>;
+    };
+    for (const [path, content] of Object.entries(legacy)) {
+      s.putRepo(path, content);
+      manifest.files[path] = { sha256: sha(content), version: '0.4.0' };
+    }
+    const oldInner = '## Rules\nReview through npx -y @ysilvestrov/detent cross-review\n';
+    const head = '# Own rules\r\n\r\n';
+    const tail = '\r\nOwn tail\r\n';
+    s.putRepo('AGENTS.md', `${head}${BEGIN}\n${oldInner}${END}\n${tail}`);
+    manifest.blocks['AGENTS.md'] = { sha256: sha(oldInner), version: '0.4.0' };
+    manifest.detentVersion = '0.4.0';
+    s.putRepo('.detent/manifest.json', `${JSON.stringify(manifest, null, 2)}\n`);
+
+    expect(s.run([])).toBe(0);
+    expect(s.out().filter((line) => line.startsWith('update'))).toEqual([
+      'update    .agents/skills/detent-cross-review/SKILL.md',
+      'update    .agents/skills/detent-design-spec/SKILL.md',
+      'update    .agents/skills/detent-design-spec/spec-format.md',
+      'update    AGENTS.md', 'update    .detent/manifest.json',
+    ]);
+    expect(s.read('AGENTS.md')).toBe(`${head}${AGENTS_BLOCK_DEV}${tail}`);
+    expect(s.read('.agents/skills/detent-cross-review/SKILL.md')).toContain('server `detent`');
+    const upgraded = s.snapshot();
+    expect(s.run([])).toBe(0);
+    expect(s.snapshot()).toEqual(upgraded);
+    expect(s.out()).toEqual([...PLAN_ORDER.map((p) => `unchanged ${p}`), ...NO_SUPERPOWERS]);
+  }, E2E_TIMEOUT);
+
+  test('a user edit to legacy shared instructions blocks migration with exit 4 and no writes', () => {
+    const s = setup();
+    expect(s.run([])).toBe(0);
+    const path = '.agents/skills/detent-cross-review/SKILL.md';
+    const legacy = 'npx -y @ysilvestrov/detent cross-review --author codex\n';
+    const manifest = JSON.parse(s.read('.detent/manifest.json')) as { files: Record<string, { sha256: string; version: string }> };
+    manifest.files[path] = { sha256: sha(legacy), version: '0.4.0' };
+    s.putRepo('.detent/manifest.json', `${JSON.stringify(manifest, null, 2)}\n`);
+    s.putRepo(path, `${legacy}My own rule\n`);
+    s.putRepo('.gitignore', 'node_modules/\n');
+    const before = s.snapshot();
+    expect(s.run([])).toBe(4);
+    expect(s.snapshot()).toEqual(before);
+    expect(s.err()).toEqual([
+      `install: conflict: ${path}: changed since detent wrote it (sha256 differs from the manifest)`,
+      'install: nothing written; restore this file by hand or move the change outside the markers, then run install again',
+    ]);
+  }, E2E_TIMEOUT);
   test('a second install changes no byte and reports everything unchanged', () => {
     const s = setup();
     expect(s.run([])).toBe(0);
@@ -260,7 +384,7 @@ describe('install: Superpowers, per target', () => {
     s.putHome('.claude/settings.json', '{ "enabledPlugins": { "superpowers@claude-plugins-official": true } }\n');
     expect(s.run([])).toBe(0);
     expect(s.read('CLAUDE.md')).toBe(BLOCK_NO_DEV);
-    expect(s.read('AGENTS.md')).toBe(BLOCK_DEV);
+    expect(s.read('AGENTS.md')).toBe(AGENTS_BLOCK_DEV);
     expect(s.out().slice(-2)).toEqual([
       'claude: Superpowers found (~/.claude/settings.json: enabledPlugins["superpowers@claude-plugins-official"]); detent-dev-cycle line in CLAUDE.md: no',
       'agents: Superpowers not found; detent-dev-cycle line in AGENTS.md: yes',
@@ -272,7 +396,7 @@ describe('install: Superpowers, per target', () => {
     mkdirSync(join(s.home, '.codex', 'plugins', 'cache', 'x', 'superpowers', '7.0.1'), { recursive: true });
     expect(s.run([])).toBe(0);
     expect(s.read('CLAUDE.md')).toBe(BLOCK_DEV);
-    expect(s.read('AGENTS.md')).toBe(BLOCK_NO_DEV);
+    expect(s.read('AGENTS.md')).toBe(AGENTS_BLOCK_NO_DEV);
     expect(s.out().slice(-2)).toEqual([
       'claude: Superpowers not found; detent-dev-cycle line in CLAUDE.md: yes',
       'agents: Superpowers found (~/.codex/plugins/cache/x/superpowers/); detent-dev-cycle line in AGENTS.md: no',
