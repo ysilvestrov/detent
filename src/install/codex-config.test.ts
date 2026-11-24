@@ -82,6 +82,28 @@ describe('planCodexConfig', () => {
     expect(planCodexConfig({ ...setup, current: Buffer.from(text) })).toEqual({ kind: 'conflict', reason: 'detent namespace is not exclusively inside an owned block' });
   });
 
+  test('rejects an array-table parent before appending the server', () => {
+    const current = Buffer.from('[["mcp_servers"]]\nlabel = "foreign"\n');
+    expect(planCodexConfig({ ...setup, current })).toEqual({ kind: 'conflict', reason: 'detent namespace uses an incompatible array table' });
+  });
+
+  test.each([
+    '[mcp_servers.detent]',
+    '[mcp_servers.detent.tools.cross_review]',
+  ])('rejects a receipt-backed array-table header replacing %s', (header) => {
+    const block = fragment.replace(header, `[${header}]`);
+    expect(planCodexConfig({ ...existing, current: Buffer.from(block), ownedBlockHash: digest(block) })).toEqual({
+      kind: 'conflict', reason: 'detent namespace uses an incompatible array table',
+    });
+  });
+
+  test('preserves an unrelated sibling array table when appending the server', () => {
+    const foreign = '[[mcp_servers.other]]\nlabel = "foreign"\n';
+    expect(planCodexConfig({ ...setup, current: Buffer.from(foreign) })).toEqual({
+      kind: 'change', beforeHash: digest(foreign), after: Buffer.from(foreign + '\n' + fragment), ownedBlockHash: digest(fragment),
+    });
+  });
+
   test('does not mistake markers or headers in a multiline string for ownership', () => {
     const current = Buffer.from('description = """\n' + fragment + '"""\n');
     expect(planCodexConfig({ ...setup, current, namespace: 'detent', ownedBlockHash: digest(fragment) })).toEqual({ kind: 'needs-action', reason: 'previously owned config block is missing' });
@@ -182,6 +204,22 @@ describe('planCodexConfig', () => {
     const block = fragment.replace('command = "/protected/node"', 'command = "/protected/node" # keep exactly').replace('# detent:codex-config end', '[mcp_servers.detent.tools.foreign]\napproval_mode = "ask"\n# detent:codex-config end');
     const next = block.replace('command = "/protected/node"', 'command = "/protected/node-22"');
     expect(planCodexConfig({ ...existing, current: Buffer.from(block), ownedBlockHash: digest(block), pin: { ...pin, node: '/protected/node-22' } })).toEqual({ kind: 'change', beforeHash: digest(block), after: Buffer.from(next), ownedBlockHash: digest(next) });
+  });
+
+  test('stops before replacing a managed multiline value containing a comment', () => {
+    const block = fragment.replace('args = ["/protected/cli.js", "mcp", "--registration", "/protected/project.json"]',
+      'args = [\n  "/protected/cli.js", # retain this note\n  "mcp",\n  "--registration",\n  "/protected/project.json",\n]');
+    expect(planCodexConfig({ ...existing, current: Buffer.from(block), ownedBlockHash: digest(block) })).toEqual({
+      kind: 'needs-action', reason: 'owned server values contain comments that cannot be safely rewritten',
+    });
+  });
+
+  test('updates a managed value containing a quoted hash character', () => {
+    const block = fragment.replace('/protected/cli.js', '/protected/cli#1.js');
+    const next = block.replace('/protected/cli#1.js', '/protected/cli#2.js');
+    expect(planCodexConfig({ ...existing, current: Buffer.from(block), ownedBlockHash: digest(block), pin: { ...pin, entrypoint: '/protected/cli#2.js' } })).toEqual({
+      kind: 'change', beforeHash: digest(block), after: Buffer.from(next), ownedBlockHash: digest(next),
+    });
   });
 
   test('does not infer namespace authority from an exact receipt', () => {

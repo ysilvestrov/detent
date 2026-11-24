@@ -15,6 +15,7 @@ const BEGIN = '# detent:codex-config begin';
 const END = '# detent:codex-config end';
 const IGNORE_BEGIN = '# detent:codex-config-ignore begin';
 const IGNORE_END = '# detent:codex-config-ignore end';
+const CROSS_REVIEW_TABLE = ['mcp_servers', 'detent', 'tools', 'cross_review'];
 const GRANT = 'approval_mode = "approve"';
 const failure = (reason: string, kind: 'conflict' | 'needs-action' = 'needs-action'): ConfigPlan => ({ kind, reason });
 
@@ -60,7 +61,7 @@ const append = (text: string, block: string): string => text === '' ? block : te
 // This is a deliberately bounded TOML reader, not a serializer. Unknown syntax fails closed.
 // Offsets always address the original text; no foreign bytes are re-rendered.
 type Token = { kind: 'string' | 'bare' | 'punct' | 'newline' | 'comment'; text: string; start: number; end: number; value?: string };
-type Statement = { kind: 'table' | 'assignment'; path: string[]; start: number; end: number; keyStart?: number; value?: Token; valueEnd?: number; comment?: Token };
+type Statement = { kind: 'table' | 'array-table' | 'assignment'; path: string[]; start: number; end: number; keyStart?: number; value?: Token; valueEnd?: number; comment?: Token };
 type Parsed = { statements: Statement[]; comments: Token[] };
 function invalid(): never { throw new Error('unsupported or ambiguous TOML'); }
 
@@ -203,7 +204,7 @@ function parse(text: string): Parsed {
       if (tables.has(identity) || dottedTables.has(identity) || assigned.some((path) => prefix(path, table))) invalid();
       tables.add(identity);
       tablePaths.push(table);
-      statements.push({ kind: 'table', path: table, ...finish(token.start) });
+      statements.push({ kind: array ? 'array-table' : 'table', path: table, ...finish(token.start) });
     } else {
       const path = [...table, ...key()]; consume('=');
       if (assigned.some((prior) => prefix(prior, path) || prefix(path, prior)) || tablePaths.some((prior) => prefix(path, prior))) invalid();
@@ -250,6 +251,10 @@ export function planCodexConfig(input: Input): ConfigPlan {
   if (native.some((statement) => block === null || statement.start < block.start || statement.end > block.end)) {
     return failure('detent namespace is not exclusively inside an owned block', 'conflict');
   }
+  // A descendant header would bind to an array element instead of a named table.
+  if (parsed.statements.some((statement) => statement.kind === 'array-table' && prefix(statement.path, CROSS_REVIEW_TABLE))) {
+    return failure('detent namespace uses an incompatible array table', 'conflict');
+  }
   if (block === null) {
     if (input.ownedBlockHash !== null || input.namespace === 'detent') return failure('previously owned config block is missing');
     if (input.mode === 'revoke') return result(input.current, input.current === null ? null : text, null);
@@ -262,7 +267,8 @@ export function planCodexConfig(input: Input): ConfigPlan {
   if (inside.some((statement) => !inNamespace(statement)) || inside[0]?.kind !== 'table' || !samePath(inside[0].path, ['mcp_servers', 'detent'])) {
     return failure('owned config fragment cannot be safely separated');
   }
-  const approval = inside.find((statement) => statement.kind === 'assignment' && samePath(statement.path, ['mcp_servers', 'detent', 'tools', 'cross_review', 'approval_mode']));
+  const approvalPath = [...CROSS_REVIEW_TABLE, 'approval_mode'];
+  const approval = inside.find((statement) => statement.kind === 'assignment' && samePath(statement.path, approvalPath));
   if (approval && (approval.value?.kind !== 'string' || approval.value.value !== 'approve' || approval.valueEnd !== approval.value.end)) {
     return failure('owned approval was removed or changed; fresh consent is required');
   }
@@ -270,7 +276,7 @@ export function planCodexConfig(input: Input): ConfigPlan {
   const matches = sha256(Buffer.from(block.text)) === input.ownedBlockHash;
   if (!matches) {
     // A prior exact receipt can also prove a single, already-completed removal.
-    const table = inside.find((statement) => statement.kind === 'table' && samePath(statement.path, ['mcp_servers', 'detent', 'tools', 'cross_review']));
+    const table = inside.find((statement) => statement.kind === 'table' && samePath(statement.path, CROSS_REVIEW_TABLE));
     const newline = table && text.slice(table.start, table.end).endsWith('\r\n') ? '\r\n' : '\n';
     const restored = table ? text.slice(block.start, table.end) + GRANT + newline + text.slice(table.end, block.end) : null;
     if (input.mode === 'revoke' && !approval && restored !== null && sha256(Buffer.from(restored)) === input.ownedBlockHash) return result(input.current, text, block.text);
@@ -288,7 +294,12 @@ export function planCodexConfig(input: Input): ConfigPlan {
   for (const [key, value] of Object.entries(fields(input.pin))) {
     const statement = inside.find((entry) => entry.kind === 'assignment' && entry.path.length === 3 && entry.path[2] === key);
     if (!statement?.value || statement.valueEnd === undefined) return failure('owned server fields are incomplete or ambiguous');
-    edits.push({ start: statement.value.start, end: statement.valueEnd, value });
+    const start = statement.value.start;
+    const end = statement.valueEnd;
+    if (parsed.comments.some((comment) => comment.start >= start && comment.start < end)) {
+      return failure('owned server values contain comments that cannot be safely rewritten');
+    }
+    edits.push({ start, end, value });
   }
   let next = text;
   for (const edit of edits.sort((a, b) => b.start - a.start)) next = next.slice(0, edit.start) + edit.value + next.slice(edit.end);
