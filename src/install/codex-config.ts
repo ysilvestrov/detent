@@ -1,0 +1,319 @@
+import { posix, win32 } from 'node:path';
+import { sha256 } from '../runtime/contract.js';
+
+export type ServerPin = { node: string; entrypoint: string; registration: string };
+export type ConfigPlan =
+  | { kind: 'change' | 'unchanged'; beforeHash: string | null; after: Buffer | null; ownedBlockHash: string | null }
+  | { kind: 'conflict' | 'needs-action'; reason: string };
+type Input = {
+  mode: 'setup' | 'revoke'; current: Buffer | null; pin: ServerPin; ownedBlockHash: string | null;
+  /** Trusted internal native proof for this exact project layer and previous file, never a CLI/proposal assertion. */
+  namespace: 'absent' | 'detent' | 'unknown'; tracked: boolean;
+};
+
+const BEGIN = '# detent:codex-config begin';
+const END = '# detent:codex-config end';
+const IGNORE_BEGIN = '# detent:codex-config-ignore begin';
+const IGNORE_END = '# detent:codex-config-ignore end';
+const GRANT = 'approval_mode = "approve"';
+const failure = (reason: string, kind: 'conflict' | 'needs-action' = 'needs-action'): ConfigPlan => ({ kind, reason });
+
+function result(current: Buffer | null, after: string | null, block: string | null): ConfigPlan {
+  const bytes = after === null ? null : Buffer.from(after);
+  return {
+    kind: current === null ? bytes === null ? 'unchanged' : 'change' : bytes !== null && current.equals(bytes) ? 'unchanged' : 'change',
+    beforeHash: current === null ? null : sha256(current), after: bytes,
+    ownedBlockHash: block === null ? null : sha256(Buffer.from(block)),
+  };
+}
+
+function decode(current: Buffer | null): string | null {
+  if (current === null) return '';
+  const text = current.toString('utf8');
+  return !text.startsWith('\ufeff') && Buffer.from(text).equals(current) ? text : null;
+}
+
+function validPath(value: string): boolean {
+  if (!value || Buffer.from(value).toString('utf8') !== value || /[\x00-\x1f\x7f]/u.test(value)) return false;
+  if (/^[A-Za-z]:[\\/]/u.test(value)) {
+    return !/[<>"|?*]/u.test(value) && !value.slice(2).includes(':') &&
+      !value.split(/[\\/]/u).slice(1).some((part) => part === '' || part === '.' || part === '..' || /[ .]$/u.test(part) || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/iu.test(part)) &&
+      win32.isAbsolute(value);
+  }
+  // UNC/device and root-relative Windows spellings need a native contract, not lexical guessing.
+  return value.startsWith('/') && !value.startsWith('//') && !value.includes('\\') && posix.isAbsolute(value) &&
+    !value.split('/').slice(1).some((part) => part === '' || part === '.' || part === '..');
+}
+
+const quoted = (value: string): string => JSON.stringify(value);
+function fields(pin: ServerPin): Record<string, string> {
+  return {
+    command: quoted(pin.node), args: `[${quoted(pin.entrypoint)}, "mcp", "--registration", ${quoted(pin.registration)}]`,
+    env: '{ NODE_OPTIONS = "", NODE_PATH = "" }', enabled_tools: '["cross_review"]', tool_timeout_sec: '930',
+  };
+}
+function fragment(pin: ServerPin): string {
+  return `${BEGIN}\n[mcp_servers.detent]\n${Object.entries(fields(pin)).map(([key, value]) => `${key} = ${value}\n`).join('')}\n[mcp_servers.detent.tools.cross_review]\n${GRANT}\n${END}\n`;
+}
+const append = (text: string, block: string): string => text === '' ? block : text + (text.endsWith('\n\n') ? '' : text.endsWith('\n') ? '\n' : '\n\n') + block;
+
+// This is a deliberately bounded TOML reader, not a serializer. Unknown syntax fails closed.
+// Offsets always address the original text; no foreign bytes are re-rendered.
+type Token = { kind: 'string' | 'bare' | 'punct' | 'newline' | 'comment'; text: string; start: number; end: number; value?: string };
+type Statement = { kind: 'table' | 'assignment'; path: string[]; start: number; end: number; keyStart?: number; value?: Token; valueEnd?: number; comment?: Token };
+type Parsed = { statements: Statement[]; comments: Token[] };
+function invalid(): never { throw new Error('unsupported or ambiguous TOML'); }
+
+function tokens(text: string): Token[] {
+  if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/u.test(text)) invalid();
+  const out: Token[] = [];
+  let at = 0;
+  while (at < text.length) {
+    const start = at;
+    const char = text[at] as string;
+    if (char === ' ' || char === '\t') { at++; continue; }
+    if (char === '\n' || char === '\r') {
+      if (char === '\r' && text[at + 1] !== '\n') invalid();
+      at += char === '\r' ? 2 : 1;
+      out.push({ kind: 'newline', text: text.slice(start, at), start, end: at }); continue;
+    }
+    if (char === '#') {
+      while (at < text.length && text[at] !== '\r' && text[at] !== '\n') at++;
+      out.push({ kind: 'comment', text: text.slice(start, at), start, end: at }); continue;
+    }
+    if ('=[]{}.,'.includes(char)) { at++; out.push({ kind: 'punct', text: char, start, end: at }); continue; }
+    if (char === '"' || char === "'") {
+      const triple = text.slice(at, at + 3) === char.repeat(3);
+      const delimiter = char.repeat(triple ? 3 : 1);
+      at += delimiter.length;
+      let value = '';
+      let closed = false;
+      while (at < text.length) {
+        if (text.startsWith(delimiter, at)) { at += delimiter.length; closed = true; break; }
+        const next = text[at] as string;
+        if ((!triple && /[\r\n]/u.test(next)) || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/u.test(next)) invalid();
+        if (next === '\r' && text[at + 1] !== '\n') invalid();
+        if (char === '"' && next === '\\') {
+          at++;
+          const escape = text[at] as string;
+          const escapes: Record<string, string> = { b: '\b', t: '\t', n: '\n', f: '\f', r: '\r', '"': '"', '\\': '\\' };
+          if (escape in escapes) { value += escapes[escape]; at++; continue; }
+          if (escape === 'u' || escape === 'U') {
+            const digits = escape === 'u' ? 4 : 8;
+            const hex = text.slice(at + 1, at + 1 + digits);
+            if (hex.length !== digits || !/^[0-9a-f]+$/iu.test(hex)) invalid();
+            const point = Number.parseInt(hex, 16);
+            if (point > 0x10ffff || (point >= 0xd800 && point <= 0xdfff)) invalid();
+            value += String.fromCodePoint(point); at += digits + 1; continue;
+          }
+          if (triple && /[ \t\r\n]/u.test(escape ?? '')) {
+            const whitespaceStart = at;
+            while (at < text.length && /[ \t\r\n]/u.test(text[at] as string)) at++;
+            if (!text.slice(whitespaceStart, at).includes('\n')) invalid();
+            continue;
+          }
+          invalid();
+        }
+        value += next; at++;
+      }
+      if (!closed) invalid();
+      out.push({ kind: 'string', text: text.slice(start, at), value, start, end: at }); continue;
+    }
+    while (at < text.length && !/[\s=\[\]{}.,#"']/u.test(text[at] as string)) at++;
+    if (at === start) invalid();
+    out.push({ kind: 'bare', text: text.slice(start, at), start, end: at });
+  }
+  return out;
+}
+
+function parse(text: string): Parsed {
+  const all = tokens(text);
+  const statements: Statement[] = [];
+  const comments = all.filter((token) => token.kind === 'comment');
+  let at = 0;
+  let table: string[] = [];
+  const assigned: string[][] = [];
+  const tables = new Set<string>();
+  const tablePaths: string[][] = [];
+  const dottedTables = new Set<string>();
+  const peek = (): Token | undefined => all[at];
+  const consume = (expected: string): Token => { const token = all[at++]; if (token?.text !== expected) invalid(); return token; };
+  const trivia = (): void => { while (peek()?.kind === 'newline' || peek()?.kind === 'comment') at++; };
+  function key(): string[] {
+    const path: string[] = [];
+    do {
+      const token = all[at++];
+      if (!token || (token.kind !== 'string' && (token.kind !== 'bare' || !/^[A-Za-z0-9_-]+$/u.test(token.text)))) invalid();
+      if (token.kind === 'string' && (token.text.startsWith('"""') || token.text.startsWith("'''"))) invalid();
+      path.push(token.value ?? token.text);
+      if (peek()?.text !== '.') break;
+      at++;
+    } while (true);
+    return path;
+  }
+  function value(): void {
+    const token = peek();
+    if (!token) invalid();
+    if (token.kind === 'string') { at++; return; }
+    if (token.text === '[') {
+      at++; trivia();
+      while (peek()?.text !== ']') {
+        value(); trivia();
+        if (peek()?.text !== ',') break;
+        at++; trivia();
+      }
+      consume(']'); return;
+    }
+    if (token.text === '{') {
+      at++;
+      const keys: string[][] = [];
+      while (peek()?.text !== '}') {
+        const path = key();
+        if (keys.some((prior) => prefix(prior, path) || prefix(path, prior))) invalid();
+        keys.push(path); consume('='); value();
+        if (peek()?.text !== ',') break;
+        at++;
+        if (peek()?.text === '}') invalid();
+      }
+      consume('}'); return;
+    }
+    let scalar = '';
+    let end = token.start;
+    while ((peek()?.kind === 'bare' || peek()?.text === '.') && (scalar === '' || peek()?.start === end)) {
+      const part = all[at++] as Token; scalar += part.text; end = part.end;
+    }
+    if (!/^(?:true|false|[+-]?(?:0|[1-9](?:_?\d)*)(?:\.\d(?:_?\d)*)?(?:[eE][+-]?\d(?:_?\d)*)?|[+-]?(?:inf|nan)|0x[\dA-Fa-f](?:_?[\dA-Fa-f])*|0o[0-7](?:_?[0-7])*|0b[01](?:_?[01])*)$/u.test(scalar)) invalid();
+  }
+  function finish(start: number): { start: number; end: number; comment?: Token } {
+    const comment = peek()?.kind === 'comment' ? all[at++] : undefined;
+    if (peek() && peek()?.kind !== 'newline') invalid();
+    const end = peek()?.kind === 'newline' ? (all[at++] as Token).end : text.length;
+    return { start: text.lastIndexOf('\n', start - 1) + 1, end, comment };
+  }
+  while (at < all.length) {
+    trivia();
+    const token = peek();
+    if (!token) break;
+    if (token.text === '[') {
+      at++;
+      const array = peek()?.text === '[';
+      if (array) at++;
+      table = key(); consume(']'); if (array) consume(']');
+      const identity = JSON.stringify(table);
+      if (tables.has(identity) || dottedTables.has(identity) || assigned.some((path) => prefix(path, table))) invalid();
+      tables.add(identity);
+      tablePaths.push(table);
+      statements.push({ kind: 'table', path: table, ...finish(token.start) });
+    } else {
+      const path = [...table, ...key()]; consume('=');
+      if (assigned.some((prior) => prefix(prior, path) || prefix(path, prior)) || tablePaths.some((prior) => prefix(path, prior))) invalid();
+      for (let length = table.length + 1; length < path.length; length++) dottedTables.add(JSON.stringify(path.slice(0, length)));
+      assigned.push(path);
+      const first = peek() as Token;
+      value();
+      const valueEnd = (all[at - 1] as Token).end;
+      statements.push({ kind: 'assignment', path, keyStart: token.start, value: first, valueEnd, ...finish(token.start) });
+    }
+  }
+  return { statements, comments };
+}
+
+const prefix = (left: string[], right: string[]): boolean => left.length <= right.length && left.every((part, index) => part === right[index]);
+const samePath = (left: string[], right: string[]): boolean => left.length === right.length && prefix(left, right);
+const inNamespace = (statement: Statement): boolean => prefix(['mcp_servers', 'detent'], statement.path) || (statement.kind === 'assignment' && statement.path.length === 1 && statement.path[0] === 'mcp_servers');
+type Block = { start: number; end: number; text: string };
+function findBlock(text: string, comments: Token[], begin: string, end: string): Block | null {
+  const standalone = comments.filter((token) => /^[ \t]*$/u.test(text.slice(text.lastIndexOf('\n', token.start - 1) + 1, token.start)));
+  const begins = standalone.filter((token) => token.text.trimEnd() === begin);
+  const ends = standalone.filter((token) => token.text.trimEnd() === end);
+  if (begins.length === 0 && ends.length === 0) return null;
+  if (begins.length !== 1 || ends.length !== 1 || (begins[0] as Token).start >= (ends[0] as Token).start) invalid();
+  const start = text.lastIndexOf('\n', (begins[0] as Token).start - 1) + 1;
+  const endToken = ends[0] as Token;
+  const newline = text.indexOf('\n', endToken.end);
+  const stop = newline < 0 ? text.length : newline + 1;
+  return { start, end: stop, text: text.slice(start, stop) };
+}
+
+/** Plans bytes only. A plan is neither native authority nor permission to delete a file. */
+export function planCodexConfig(input: Input): ConfigPlan {
+  if (input.tracked) return failure('project Codex config is tracked', 'conflict');
+  if (!Object.values(input.pin).every(validPath)) return failure('pin paths must be absolute, unambiguous file paths');
+  if (input.namespace === 'unknown') return failure('project namespace has no verified native proof');
+  const text = decode(input.current);
+  if (text === null) return failure('config must be valid UTF-8 without a BOM');
+  let parsed: Parsed;
+  let block: Block | null;
+  try { parsed = parse(text); block = findBlock(text, parsed.comments, BEGIN, END); }
+  catch { return failure('config syntax or managed markers cannot be safely separated'); }
+  const native = parsed.statements.filter(inNamespace);
+  if (native.some((statement) => block === null || statement.start < block.start || statement.end > block.end)) {
+    return failure('detent namespace is not exclusively inside an owned block', 'conflict');
+  }
+  if (block === null) {
+    if (input.ownedBlockHash !== null || input.namespace === 'detent') return failure('previously owned config block is missing');
+    if (input.mode === 'revoke') return result(input.current, input.current === null ? null : text, null);
+    const next = fragment(input.pin);
+    return result(input.current, append(text, next), next);
+  }
+  if (input.namespace !== 'detent') return failure('owned config namespace has no matching native proof');
+  if (input.ownedBlockHash === null || !/^[a-f0-9]{64}$/u.test(input.ownedBlockHash)) return failure('owned config block has no protected receipt');
+  const inside = parsed.statements.filter((statement) => statement.start >= block.start && statement.end <= block.end);
+  if (inside.some((statement) => !inNamespace(statement)) || inside[0]?.kind !== 'table' || !samePath(inside[0].path, ['mcp_servers', 'detent'])) {
+    return failure('owned config fragment cannot be safely separated');
+  }
+  const approval = inside.find((statement) => statement.kind === 'assignment' && samePath(statement.path, ['mcp_servers', 'detent', 'tools', 'cross_review', 'approval_mode']));
+  if (approval && (approval.value?.kind !== 'string' || approval.value.value !== 'approve' || approval.valueEnd !== approval.value.end)) {
+    return failure('owned approval was removed or changed; fresh consent is required');
+  }
+  if (!approval && input.mode === 'setup') return failure('owned approval was removed or changed; fresh consent is required');
+  const matches = sha256(Buffer.from(block.text)) === input.ownedBlockHash;
+  if (!matches) {
+    // A prior exact receipt can also prove a single, already-completed removal.
+    const table = inside.find((statement) => statement.kind === 'table' && samePath(statement.path, ['mcp_servers', 'detent', 'tools', 'cross_review']));
+    const newline = table && text.slice(table.start, table.end).endsWith('\r\n') ? '\r\n' : '\n';
+    const restored = table ? text.slice(block.start, table.end) + GRANT + newline + text.slice(table.end, block.end) : null;
+    if (input.mode === 'revoke' && !approval && restored !== null && sha256(Buffer.from(restored)) === input.ownedBlockHash) return result(input.current, text, block.text);
+    return failure('owned config block differs from its protected receipt');
+  }
+  if (input.mode === 'revoke') {
+    if (!approval) return result(input.current, text, block.text);
+    // Keep any inline comment byte-for-byte. Otherwise remove just this assignment line.
+    const removeStart = approval.comment ? approval.keyStart as number : approval.start;
+    const removeEnd = approval.comment ? approval.valueEnd as number : approval.end;
+    const next = text.slice(0, removeStart) + text.slice(removeEnd);
+    return result(input.current, next, next.slice(block.start, block.end - (removeEnd - removeStart)));
+  }
+  const edits: { start: number; end: number; value: string }[] = [];
+  for (const [key, value] of Object.entries(fields(input.pin))) {
+    const statement = inside.find((entry) => entry.kind === 'assignment' && entry.path.length === 3 && entry.path[2] === key);
+    if (!statement?.value || statement.valueEnd === undefined) return failure('owned server fields are incomplete or ambiguous');
+    edits.push({ start: statement.value.start, end: statement.valueEnd, value });
+  }
+  let next = text;
+  for (const edit of edits.sort((a, b) => b.start - a.start)) next = next.slice(0, edit.start) + edit.value + next.slice(edit.end);
+  const difference = next.length - text.length;
+  return result(input.current, next, next.slice(block.start, block.end + difference));
+}
+
+/** The caller must still check the actual Git index and effective check-ignore result. */
+export function planConfigIgnore(current: Buffer | null): ConfigPlan {
+  const text = decode(current);
+  if (text === null) return failure('ignore must be valid UTF-8 without a BOM');
+  const comments: Token[] = [];
+  let offset = 0;
+  for (const line of text.split(/(?<=\n)/u)) {
+    const body = line.replace(/\r?\n$/u, '');
+    comments.push({ kind: 'comment', text: body.trim(), start: offset, end: offset + body.length });
+    offset += line.length;
+  }
+  let block: Block | null;
+  try { block = findBlock(text, comments, IGNORE_BEGIN, IGNORE_END); }
+  catch { return failure('ignore managed markers are ambiguous', 'conflict'); }
+  const desired = `${IGNORE_BEGIN}\n/.codex/config.toml\n${IGNORE_END}\n`;
+  if (block !== null) {
+    if (block.text.replaceAll('\r\n', '\n') !== desired) return failure('ignore managed block was edited', 'conflict');
+    return result(current, text, block.text);
+  }
+  return result(current, append(text, desired), desired);
+}
