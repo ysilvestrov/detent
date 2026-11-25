@@ -1,9 +1,12 @@
 import { realpathSync } from 'node:fs';
 import { lstat, readFile, realpath } from 'node:fs/promises';
-import { isAbsolute, join, normalize, parse, relative, resolve, sep } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { safeComponent } from '../runtime/contract.js';
 import type { ProtectedRecord } from '../runtime/project-record.js';
+import { absolutePath, canonicalGitPath, canonicalWorktreeList, checkedNativePath, checkMainCheckout, checkWorktreeMetadata, commonMetadataIdentity, protectedAbsolutePath } from './git-metadata.js';
 import { execGitFile } from './git-process.js';
+
+export { protectedAbsolutePath } from './git-metadata.js';
 
 export type ReviewerId = 'claude';
 export interface Reviewer { id: ReviewerId; executable: string; model?: string }
@@ -38,21 +41,6 @@ const object = (value: unknown): value is Record<string, unknown> => typeof valu
 function exactKeys(value: Record<string, unknown>, keys: readonly string[], label: string): void {
   if (Object.keys(value).some((key) => !keys.includes(key))) throw new Error(`invalid registration ${label}: unknown field`);
   if (keys.some((key) => !(key in value))) throw new Error(`invalid registration ${label}: missing field`);
-}
-
-function absolutePath(value: unknown, label: string): string {
-  if (typeof value !== 'string' || !isAbsolute(value) || normalize(value) !== value) throw new Error(`invalid registration ${label}: expected canonical absolute path`);
-  return value;
-}
-
-// Spelling only. Native identity checks belong to live admission and trusted setup.
-export function protectedAbsolutePath(value: unknown, label: string): string {
-  const path = absolutePath(value, label);
-  const root = parse(path).root;
-  if (path.includes('\0') || (path.endsWith(sep) && path !== root)
-    || (windows && !/^(?:[A-Za-z]:\\|\\\\[^\\]+\\[^\\]+\\)$/.test(root))
-    || (windows && /^\\\\[?.]\\/.test(root))) throw new Error(`invalid protected ${label}: expected canonical absolute path`);
-  return path;
 }
 
 function identityFields(value: Record<string, unknown>, label: string): void {
@@ -139,17 +127,11 @@ export function gitEnvironment(): NodeJS.ProcessEnv {
   };
 }
 
-async function git(cwd: string, executable: string, args: string[], options: AdmissionOptions): Promise<string> {
+async function git(cwd: string, executable: string, args: string[], options: AdmissionOptions): Promise<Buffer> {
   const env = gitEnvironment();
   const stdout = await execGitFile(executable, ['-c', 'protocol.allow=never', ...args], { cwd, env, maxBuffer: 1024 * 1024, signal: options.signal, timeout: remaining(options) });
   remaining(options);
-  return stdout.toString('utf8').trim();
-}
-
-function checkedNativePath(path: string, label: string): string {
-  protectedAbsolutePath(path, label);
-  if (realpathSync.native(path) !== path) throw new Error(`${label} must be a native canonical path`);
-  return path;
+  return stdout;
 }
 
 async function checkedExecutable(path: string, label: string, protectedPaths: boolean): Promise<string> {
@@ -161,19 +143,45 @@ async function checkedExecutable(path: string, label: string, protectedPaths: bo
   return path;
 }
 
-async function gitPath(cwd: string, executable: string, arg: string, options: AdmissionOptions, protectedPaths: boolean): Promise<string> {
-  const raw = await git(cwd, executable, ['rev-parse', arg], options);
-  const path = isAbsolute(raw) ? raw : resolve(cwd, raw);
-  if (protectedPaths) return checkedNativePath(normalize(path), 'Git checkout or metadata path');
-  return realpath(path);
+async function manualGitPath(git: (cwd: string, args: string[]) => Promise<Buffer>, cwd: string, arg: string): Promise<string> {
+  const raw = (await git(cwd, ['rev-parse', arg])).toString('utf8').trim();
+  return realpath(isAbsolute(raw) ? raw : resolve(cwd, raw));
 }
 
 async function assertCommonIdentity(registration: ProtectedRecord): Promise<void> {
-  const path = checkedNativePath(registration.gitCommonDir, 'Git common directory');
-  const stat = await lstat(path, { bigint: true });
-  if (!stat.isDirectory() || stat.ino <= 0n
-    || stat.dev.toString() !== registration.gitCommonIdentity.dev
-    || stat.ino.toString() !== registration.gitCommonIdentity.ino) throw new Error('Git common directory metadata identity mismatch');
+  const { dev, ino } = await commonMetadataIdentity(registration.gitCommonDir);
+  if (dev !== registration.gitCommonIdentity.dev || ino !== registration.gitCommonIdentity.ino) {
+    throw new Error('Git common directory metadata identity mismatch');
+  }
+}
+
+async function checkManualCheckout(git: (cwd: string, args: string[]) => Promise<Buffer>, root: string, registration: ProjectRegistration): Promise<void> {
+  const main = registration.mainRoot;
+  const mainRoot = await manualGitPath(git, main, '--show-toplevel');
+  const mainGitDir = await manualGitPath(git, main, '--absolute-git-dir');
+  const mainCommon = await manualGitPath(git, main, '--git-common-dir');
+  if (pathKey(mainRoot) !== pathKey(main) || pathKey(mainGitDir) !== pathKey(mainCommon)
+    || pathKey(mainCommon) !== pathKey(registration.gitCommonDir)) throw new Error('registered main checkout identity mismatch');
+  const mainDotGit = join(main, '.git');
+  const mainDotGitStat = await lstat(mainDotGit);
+  let primaryWorktreeEntry: string;
+  if (mainDotGitStat.isDirectory() && !mainDotGitStat.isSymbolicLink()) {
+    if (pathKey(await realpath(mainDotGit)) !== pathKey(mainCommon)) throw new Error('main .git directory differs from registered common-dir');
+    primaryWorktreeEntry = main;
+  } else if (mainDotGitStat.isFile() && mainDotGitStat.nlink === 1 && pathKey(await realpath(mainDotGit)) === pathKey(mainDotGit)) {
+    primaryWorktreeEntry = mainCommon;
+  } else {
+    throw new Error('main .git must be a canonical directory or regular separate-git-dir file');
+  }
+  const metadataRoot = await manualGitPath(git, root, '--show-toplevel');
+  const gitDir = await manualGitPath(git, root, '--absolute-git-dir');
+  const common = await manualGitPath(git, root, '--git-common-dir');
+  if (pathKey(metadataRoot) !== pathKey(root) || pathKey(common) !== pathKey(mainCommon)
+    || (pathKey(root) === pathKey(main) ? pathKey(gitDir) !== pathKey(common) : pathKey(gitDir) === pathKey(common))) throw new Error('Git identity or active worktree registration mismatch');
+  const listed = (await git(root, ['worktree', 'list', '--porcelain', '-z'])).toString('utf8').trim()
+    .split('\0').filter((field) => field.startsWith('worktree ')).map((field) => resolve(field.slice('worktree '.length)));
+  if (pathKey(listed[0] ?? '') !== pathKey(primaryWorktreeEntry)
+    || (pathKey(root) !== pathKey(main) && !listed.some((path) => pathKey(path) === pathKey(root)))) throw new Error('Git worktree membership differs from registration');
 }
 
 export async function readAdmission(registrationPath: string, cwd: string, identity: RuntimeIdentity, options: AdmissionOptions = {}): Promise<Admission> {
@@ -223,37 +231,20 @@ export async function readAdmission(registrationPath: string, cwd: string, ident
     }
   }
   for (const reviewer of capability.reviewers) await checkedExecutable(reviewer.executable, 'reviewer executable', protectedPaths);
-  const main = registration.mainRoot;
-  if (protectedPaths) checkedNativePath(main, 'registered main checkout');
-  const mainRoot = await gitPath(main, canonicalGit, '--show-toplevel', options, protectedPaths);
-  const mainGitDir = await gitPath(main, canonicalGit, '--absolute-git-dir', options, protectedPaths);
-  const mainCommon = await gitPath(main, canonicalGit, '--git-common-dir', options, protectedPaths);
-  if (key(mainRoot) !== key(main) || key(mainGitDir) !== key(mainCommon) || key(mainCommon) !== key(registration.gitCommonDir)) throw new Error('registered main checkout identity mismatch');
-  const mainDotGit = join(main, '.git');
-  const mainDotGitStat = await lstat(mainDotGit);
-  const realGitPath = (path: string): string | Promise<string> => protectedPaths ? realpathSync.native(path) : realpath(path);
-  let primaryWorktreeEntry: string;
-  if (mainDotGitStat.isDirectory() && !mainDotGitStat.isSymbolicLink()) {
-    if (key(await realGitPath(mainDotGit)) !== key(mainCommon)) throw new Error('main .git directory differs from registered common-dir');
-    primaryWorktreeEntry = main;
-  } else if (mainDotGitStat.isFile() && mainDotGitStat.nlink === 1 && key(await realGitPath(mainDotGit)) === key(mainDotGit)) {
-    primaryWorktreeEntry = mainCommon;
+  const readGit = (directory: string, args: string[]) => git(directory, canonicalGit, args, options);
+  if (registration.schemaVersion === 2) {
+    const { mainRoot, gitCommonDir } = registration;
+    await checkMainCheckout(readGit, mainRoot, gitCommonDir);
+    const metadataRoot = await canonicalGitPath(readGit, root, '--show-toplevel');
+    const gitDir = await canonicalGitPath(readGit, root, '--absolute-git-dir');
+    const common = await canonicalGitPath(readGit, root, '--git-common-dir');
+    if (metadataRoot !== root || common !== gitCommonDir) throw new Error('Git identity or active worktree registration mismatch');
+    const listed = await canonicalWorktreeList(readGit, root);
+    await checkWorktreeMetadata(root, mainRoot, gitDir, common, listed, options.signal);
+    await assertCommonIdentity(registration);
   } else {
-    throw new Error('main .git must be a canonical directory or regular separate-git-dir file');
+    await checkManualCheckout(readGit, root, registration);
   }
-  const metadataRoot = await gitPath(root, canonicalGit, '--show-toplevel', options, protectedPaths);
-  const gitDir = await gitPath(root, canonicalGit, '--absolute-git-dir', options, protectedPaths);
-  const common = await gitPath(root, canonicalGit, '--git-common-dir', options, protectedPaths);
-  if (key(metadataRoot) !== key(root) || key(common) !== key(mainCommon)
-    || (key(root) === key(main) ? key(gitDir) !== key(common) : key(gitDir) === key(common))) throw new Error('Git identity or active worktree registration mismatch');
-  const listed = (await git(root, canonicalGit, ['worktree', 'list', '--porcelain', '-z'], options))
-    .split('\0').filter((field) => field.startsWith('worktree ')).map((field) => {
-      const path = field.slice('worktree '.length);
-      return protectedPaths ? normalize(path) : resolve(path);
-    });
-  if (key(listed[0] ?? '') !== key(primaryWorktreeEntry)
-    || (key(root) !== key(main) && !listed.some((path) => key(path) === key(root)))) throw new Error('Git worktree membership differs from registration');
-  if (registration.schemaVersion === 2) await assertCommonIdentity(registration);
   remaining(options);
   return { registration, capability, root, gitExecutable: canonicalGit };
 }

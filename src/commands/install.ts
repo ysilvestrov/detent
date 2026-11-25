@@ -97,6 +97,51 @@ const readOrNull = (path: string): string | null => (existsSync(path) ? readFile
 // A project path (`/`-separated) on disk.
 const onDisk = (root: string, path: string) => join(root, ...path.split('/'));
 
+const CODEX_CONFIG_PATH = '.codex/config.toml';
+
+function pathIdentity(path: string): string | null {
+  const stat = statSync(path, { bigint: true, throwIfNoEntry: false });
+  if (stat === undefined) {
+    // A dangling link is not evidence that two path spellings are distinct.
+    if (lstatSync(path, { throwIfNoEntry: false }) === undefined) return null;
+    throw new Error('config path has an unresolved target');
+  }
+  if (stat.dev < 0n || stat.ino <= 0n) throw new Error('config path identity is unavailable');
+  return String(stat.dev) + ':' + String(stat.ino);
+}
+
+function trackedCodexConfig(root: string, inheritedEnv: Env): boolean {
+  // Discover the real checkout and index, ignoring inherited repository, index and pathspec overrides.
+  const overrides = /^GIT_(DIR|COMMON_DIR|WORK_TREE|IMPLICIT_WORK_TREE|INDEX_FILE|LITERAL_PATHSPECS|GLOB_PATHSPECS|NOGLOB_PATHSPECS|ICASE_PATHSPECS)$/i;
+  const env = Object.fromEntries(Object.entries(inheritedEnv).filter(([key]) => !overrides.test(key)));
+  if (gitToplevel(root, env) !== root) throw new Error('different checkout');
+  const listed = spawnSync('git', ['ls-files', '--cached', '-z', '--', ':(icase,literal)' + CODEX_CONFIG_PATH], {
+    cwd: root, env, encoding: 'utf8', windowsHide: true,
+  });
+  if (listed.error || listed.status !== 0 || (listed.stdout !== '' && !listed.stdout.endsWith('\0'))) {
+    throw new Error('cannot read index entries');
+  }
+  const candidates = new Set(listed.stdout.split('\0').filter(Boolean).map((path) => path.split('/').slice(0, 2).join('/')));
+  if (candidates.has(CODEX_CONFIG_PATH)) return true;
+  if (candidates.size === 0) return false;
+
+  const destination = onDisk(root, CODEX_CONFIG_PATH);
+  const destinationIdentity = pathIdentity(destination);
+  for (const name of candidates) {
+    const candidate = onDisk(root, name);
+    const candidateIdentity = pathIdentity(candidate);
+    if (destinationIdentity !== null && destinationIdentity === candidateIdentity) return true;
+    if (destinationIdentity !== null || candidateIdentity !== null) continue;
+
+    // With neither leaf present, distinct parent lookups can still disprove an alias.
+    // If the parents are the same object or both absent, their future leaf identity is unknown.
+    if (pathIdentity(dirname(destination)) === pathIdentity(dirname(candidate))) {
+      throw new Error('case-variant config identity is ambiguous');
+    }
+  }
+  return false;
+}
+
 function describeFinding(finding: SuperpowersFinding): string {
   const where = finding.where.length > 0 ? ` (${finding.where.join('; ')})` : '';
   return `Superpowers ${finding.found ? 'found' : 'not found'}${where}`;
@@ -213,31 +258,17 @@ export async function install(argv: readonly string[], io: InstallIo): Promise<n
     print(`${target}: ${describeFinding(superpowers[target])}${override}; detent-dev-cycle line in ${BLOCK_FILE[target]}: ${line}`);
   }
   for (const note of plan.notes) print(`note: ${note}`);
+  const codexRequested = hosts.some((host) => host === 'codex-cli' || host === 'codex-desktop');
+  if (codexRequested && opts.permissions !== 'skip') {
+    try {
+      if (trackedCodexConfig(root, io.env)) return fail(EXIT.conflict, '.codex/config.toml is tracked; nothing written');
+    } catch {
+      return fail(EXIT.conflict, 'cannot verify whether .codex/config.toml is tracked in this checkout; nothing written');
+    }
+  }
   if (opts.dryRun) {
     print('nothing written');
     return EXIT.ok;
-  }
-
-  const codexRequested = hosts.some((host) => host === 'codex-cli' || host === 'codex-desktop');
-  if (codexRequested && opts.permissions !== 'skip') {
-    // Discover the repository from this checkout, ignoring inherited repository and index overrides.
-    const overrides = /^GIT_(DIR|COMMON_DIR|WORK_TREE|IMPLICIT_WORK_TREE|INDEX_FILE)$/i;
-    const env = Object.fromEntries(Object.entries(io.env).filter(([key]) => !overrides.test(key)));
-    const unverifiable = 'cannot verify whether .codex/config.toml is tracked in this checkout; nothing written';
-    let checkout: string;
-    try {
-      checkout = gitToplevel(root, env);
-    } catch {
-      return fail(EXIT.conflict, unverifiable);
-    }
-    if (checkout !== root) return fail(EXIT.conflict, unverifiable);
-    const tracked = spawnSync('git', ['--literal-pathspecs', 'ls-files', '--error-unmatch', '--', '.codex/config.toml'], {
-      cwd: root, env, encoding: 'utf8', windowsHide: true,
-    });
-    if (tracked.error || (tracked.status !== 0 && tracked.status !== 1)) {
-      return fail(EXIT.conflict, unverifiable);
-    }
-    if (tracked.status === 0) return fail(EXIT.conflict, '.codex/config.toml is tracked; nothing written');
   }
   // The later transaction must validate and apply the entire reviewed proposal. Ordinary
   // delivery cannot apply any part of it, or receive its privileged write scope.
@@ -254,7 +285,7 @@ export async function install(argv: readonly string[], io: InstallIo): Promise<n
       return fail(EXIT.usage, `writing ${a.path} failed: ${messageOf(error)}`);
     }
   }
-  if (hosts.includes('agy')) io.out('agy: use npx -y @ysilvestrov/detent cross-review --author <id>; manual host setup');
+  if (hosts.includes('agy')) io.out('agy: manual host setup. Use npx -y @ysilvestrov/detent cross-review --author <id>. Use --author agy on Gemini or --author claude on Claude. Handle any host approval manually for that exact invocation.');
   if (codexRequested) {
     io.out(`${hosts.filter((host) => host !== 'agy').join(',')}: files delivered; permission setup incomplete; runtime and live review unverified`);
     return EXIT.incomplete;

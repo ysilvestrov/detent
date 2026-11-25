@@ -2,11 +2,13 @@ import { createHash } from 'node:crypto';
 import { describe, expect, test } from 'vitest';
 import { planCodexConfig, planConfigIgnore, type ServerPin } from './codex-config.js';
 
-const pin: ServerPin = { node: '/protected/node', entrypoint: '/protected/cli.js', registration: '/protected/project.json' };
+const windows = process.platform === 'win32';
+const protectedDir = windows ? 'C:/protected' : '/protected';
+const pin: ServerPin = { node: protectedDir + '/node', entrypoint: protectedDir + '/cli.js', registration: protectedDir + '/project.json' };
 const fragment = '# detent:codex-config begin\n' +
   '[mcp_servers.detent]\n' +
-  'command = "/protected/node"\n' +
-  'args = ["/protected/cli.js", "mcp", "--registration", "/protected/project.json"]\n' +
+  'command = "' + protectedDir + '/node"\n' +
+  'args = ["' + protectedDir + '/cli.js", "mcp", "--registration", "' + protectedDir + '/project.json"]\n' +
   'env = { NODE_OPTIONS = "", NODE_PATH = "" }\n' +
   'enabled_tools = ["cross_review"]\n' +
   'tool_timeout_sec = 930\n' +
@@ -42,14 +44,24 @@ describe('planCodexConfig', () => {
 
   test('preserves suffix tables and CRLF bytes when changing a pin', () => {
     const current = Buffer.from('# before\r\n' + fragment + '[foreign]\r\nkey = 7\r\n');
-    const next = fragment.replace('command = "/protected/node"', 'command = "/protected/node-22"');
-    expect(planCodexConfig({ ...existing, current, pin: { ...pin, node: '/protected/node-22' } })).toEqual({ kind: 'change', beforeHash: digest(current), after: Buffer.from('# before\r\n' + next + '[foreign]\r\nkey = 7\r\n'), ownedBlockHash: digest(next) });
+    const next = fragment.replace('/node"', '/node-22"');
+    expect(planCodexConfig({ ...existing, current, pin: { ...pin, node: protectedDir + '/node-22' } })).toEqual({ kind: 'change', beforeHash: digest(current), after: Buffer.from('# before\r\n' + next + '[foreign]\r\nkey = 7\r\n'), ownedBlockHash: digest(next) });
   });
 
-  test('escapes absolute Windows paths and keeps Unicode', () => {
-    const nextPin = { node: 'C:\\Захист\\node.exe', entrypoint: 'C:\\Захист\\cli.js', registration: '/protected/"binding".json' };
-    const next = fragment.replace('"/protected/node"', '"C:\\\\Захист\\\\node.exe"').replace('"/protected/cli.js"', '"C:\\\\Захист\\\\cli.js"').replace('"/protected/project.json"', '"/protected/\\"binding\\".json"');
+  test.skipIf(!windows)('escapes absolute Windows paths and keeps Unicode', () => {
+    const nextPin = { node: 'C:\\Захист\\node.exe', entrypoint: 'C:\\Захист\\cli.js', registration: 'C:\\Захист\\binding.json' };
+    const next = fragment.replace('"C:/protected/node"', '"C:\\\\Захист\\\\node.exe"').replace('"C:/protected/cli.js"', '"C:\\\\Захист\\\\cli.js"').replace('"C:/protected/project.json"', '"C:\\\\Захист\\\\binding.json"');
     expect(planCodexConfig({ ...setup, pin: nextPin })).toEqual({ kind: 'change', beforeHash: null, after: Buffer.from(next), ownedBlockHash: digest(next) });
+  });
+
+  test.skipIf(windows)('escapes quotes and keeps Unicode in a POSIX path', () => {
+    const nextPin = { ...pin, registration: '/Захист/"binding".json' };
+    const next = fragment.replace('"/protected/project.json"', '"/Захист/\\"binding\\".json"');
+    expect(planCodexConfig({ ...setup, pin: nextPin })).toEqual({ kind: 'change', beforeHash: null, after: Buffer.from(next), ownedBlockHash: digest(next) });
+  });
+
+  test.each(windows ? ['/protected/project.json', '\\protected\\project.json'] : ['C:\\protected\\project.json', 'C:/protected/project.json'])('rejects a registration path from a different platform or without a drive: %j', (registration) => {
+    expect(planCodexConfig({ ...setup, pin: { ...pin, registration } })).toEqual({ kind: 'needs-action', reason: 'pin paths must be absolute, unambiguous file paths' });
   });
 
   test.each(['node', '', 'C:node.exe', '\\node.exe', '/safe/../node', '/safe/./node', '/safe/node\n', '/safe/\u0000node', 'C:\\safe\\node.exe:stream', '\\\\?\\C:\\node.exe', '/safe/\ud800', 'C:\\safe\\NUL.exe', 'C:\\con\\node.exe'])('rejects unsafe or ambiguous pin %j', (node) => {
@@ -201,14 +213,14 @@ describe('planCodexConfig', () => {
   });
 
   test('preserves inline comments and foreign tools when updating a pin', () => {
-    const block = fragment.replace('command = "/protected/node"', 'command = "/protected/node" # keep exactly').replace('# detent:codex-config end', '[mcp_servers.detent.tools.foreign]\napproval_mode = "ask"\n# detent:codex-config end');
-    const next = block.replace('command = "/protected/node"', 'command = "/protected/node-22"');
-    expect(planCodexConfig({ ...existing, current: Buffer.from(block), ownedBlockHash: digest(block), pin: { ...pin, node: '/protected/node-22' } })).toEqual({ kind: 'change', beforeHash: digest(block), after: Buffer.from(next), ownedBlockHash: digest(next) });
+    const block = fragment.replace('/node"', '/node" # keep exactly').replace('# detent:codex-config end', '[mcp_servers.detent.tools.foreign]\napproval_mode = "ask"\n# detent:codex-config end');
+    const next = block.replace('/node"', '/node-22"');
+    expect(planCodexConfig({ ...existing, current: Buffer.from(block), ownedBlockHash: digest(block), pin: { ...pin, node: protectedDir + '/node-22' } })).toEqual({ kind: 'change', beforeHash: digest(block), after: Buffer.from(next), ownedBlockHash: digest(next) });
   });
 
   test('stops before replacing a managed multiline value containing a comment', () => {
-    const block = fragment.replace('args = ["/protected/cli.js", "mcp", "--registration", "/protected/project.json"]',
-      'args = [\n  "/protected/cli.js", # retain this note\n  "mcp",\n  "--registration",\n  "/protected/project.json",\n]');
+    const block = fragment.replace(/^args = .*$/m,
+      'args = [\n  "' + protectedDir + '/cli.js", # retain this note\n  "mcp",\n  "--registration",\n  "' + protectedDir + '/project.json",\n]');
     expect(planCodexConfig({ ...existing, current: Buffer.from(block), ownedBlockHash: digest(block) })).toEqual({
       kind: 'needs-action', reason: 'owned server values contain comments that cannot be safely rewritten',
     });
@@ -217,7 +229,7 @@ describe('planCodexConfig', () => {
   test('updates a managed value containing a quoted hash character', () => {
     const block = fragment.replace('/protected/cli.js', '/protected/cli#1.js');
     const next = block.replace('/protected/cli#1.js', '/protected/cli#2.js');
-    expect(planCodexConfig({ ...existing, current: Buffer.from(block), ownedBlockHash: digest(block), pin: { ...pin, entrypoint: '/protected/cli#2.js' } })).toEqual({
+    expect(planCodexConfig({ ...existing, current: Buffer.from(block), ownedBlockHash: digest(block), pin: { ...pin, entrypoint: protectedDir + '/cli#2.js' } })).toEqual({
       kind: 'change', beforeHash: digest(block), after: Buffer.from(next), ownedBlockHash: digest(next),
     });
   });

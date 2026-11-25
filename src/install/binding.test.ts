@@ -1,7 +1,7 @@
-import { execFileSync } from 'node:child_process';
-import { closeSync, cpSync, ftruncateSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { closeSync, cpSync, ftruncateSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, relative } from 'node:path';
+import { isAbsolute, join, relative } from 'node:path';
 import { afterEach, expect, test, vi } from 'vitest';
 import * as gitProcess from '../mcp/git-process.js';
 import { gitEnvironment } from '../mcp/registration.js';
@@ -11,6 +11,8 @@ const gitExecutable = realpathSync.native(join(execFileSync('git', ['--exec-path
   encoding: 'utf8', env: gitEnvironment(), windowsHide: true,
 }).trim(), process.platform === 'win32' ? 'git.exe' : 'git'));
 const fixtureRoot = () => realpathSync.native(mkdtempSync(join(tmpdir(), 'detent-install-binding-')));
+const worktreeHelp = spawnSync(gitExecutable, ['worktree', 'add', '-h'], { encoding: 'utf8', env: gitEnvironment(), windowsHide: true });
+const supportsRelativeWorktrees = (worktreeHelp.stdout + worktreeHelp.stderr).includes('relative-paths');
 
 function git(cwd: string, ...args: string[]): string {
   return execFileSync(gitExecutable, args, { cwd, encoding: 'utf8', env: gitEnvironment(), windowsHide: true });
@@ -141,6 +143,60 @@ test('accepts a relative .git pointer to the same canonical separate metadata', 
   const f = fixture('separate');
   pointGitFile(f.main, join('..', 'external metadata'));
   await expect(inspectCheckout(f.main, gitExecutable)).resolves.toEqual({ root: f.main, binding: f.binding });
+});
+
+test('verifies a relative linked .git pointer against its checkout backlink', async () => {
+  const f = fixture();
+  const gitDir = git(f.linked, 'rev-parse', '--absolute-git-dir').trim();
+  pointGitFile(f.linked, relative(f.linked, gitDir));
+  await expect(inspectCheckout(f.linked, gitExecutable)).resolves.toEqual({ root: f.linked, binding: f.binding });
+});
+
+test.skipIf(!supportsRelativeWorktrees)('verifies a Git-created worktree whose forward pointer and backlink are both relative', async () => {
+  const f = fixture();
+  const checkout = join(f.base, 'relative linked');
+  git(f.main, 'worktree', 'add', '--relative-paths', '-q', '-b', 'relative', checkout);
+  const gitDir = git(checkout, 'rev-parse', '--absolute-git-dir').trim();
+  const forward = readFileSync(join(checkout, '.git'), 'utf8').slice('gitdir: '.length).trimEnd();
+  const backlink = readFileSync(join(gitDir, 'gitdir'), 'utf8').trimEnd();
+  expect(isAbsolute(forward)).toBe(false);
+  expect(isAbsolute(backlink)).toBe(false);
+  await expect(inspectCheckout(checkout, gitExecutable)).resolves.toEqual({ root: checkout, binding: f.binding });
+});
+
+test('rejects one Git-listed linked checkout pointing to the other linked member’s private metadata', async () => {
+  const f = fixture();
+  const sibling = join(f.base, 'linked sibling');
+  git(f.main, 'worktree', 'add', '-q', '-b', 'sibling', sibling);
+  const siblingGitDir = git(sibling, 'rev-parse', '--absolute-git-dir').trim();
+  pointGitFile(f.linked, siblingGitDir);
+  expect(git(f.linked, 'rev-parse', '--absolute-git-dir').trim()).toBe(siblingGitDir);
+  expect(git(f.linked, 'worktree', 'list', '--porcelain', '-z').split('\0')).toContain('worktree ' + f.linked.split('\\').join('/'));
+  await expect(inspectCheckout(f.linked, gitExecutable)).rejects.toThrow(/linked Git backlink/i);
+});
+
+test('rejects two private Git directories both claiming the same linked checkout', async () => {
+  const f = fixture();
+  const sibling = join(f.base, 'linked sibling');
+  git(f.main, 'worktree', 'add', '-q', '-b', 'sibling', sibling);
+  const siblingGitDir = git(sibling, 'rev-parse', '--absolute-git-dir').trim();
+  pointGitFile(f.linked, siblingGitDir);
+  writeFileSync(join(siblingGitDir, 'gitdir'), join(f.linked, '.git').split('\\').join('/') + '\n');
+  const rootEntry = 'worktree ' + f.linked.split('\\').join('/');
+  const paths = git(f.linked, 'worktree', 'list', '--porcelain', '-z').split('\\').join('/').split('\0');
+  expect(paths.filter(entry => entry === rootEntry)).toEqual([rootEntry, rootEntry]);
+  await expect(inspectCheckout(f.linked, gitExecutable)).rejects.toThrow(/worktree membership/i);
+});
+
+test('rejects detached private Git metadata that otherwise points back to the checkout', async () => {
+  const f = fixture();
+  const gitDir = git(f.linked, 'rev-parse', '--absolute-git-dir').trim();
+  const detached = join(f.base, 'detached metadata');
+  cpSync(gitDir, detached, { recursive: true });
+  writeFileSync(join(detached, 'commondir'), f.common + '\n');
+  pointGitFile(f.linked, detached);
+  expect(git(f.linked, 'rev-parse', '--absolute-git-dir').trim()).toBe(detached.split('\\').join('/'));
+  await expect(inspectCheckout(f.linked, gitExecutable)).rejects.toThrow(/registered private Git directory/i);
 });
 
 test('reports a new physical identity when metadata has been replaced at the same path', async () => {
