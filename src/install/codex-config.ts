@@ -36,12 +36,12 @@ function decode(current: Buffer | null): string | null {
 
 function validPath(value: string): boolean {
   if (!value || Buffer.from(value).toString('utf8') !== value || /[\x00-\x1f\x7f]/u.test(value)) return false;
-  if (/^[A-Za-z]:[\\/]/u.test(value)) {
-    return !/[<>"|?*]/u.test(value) && !value.slice(2).includes(':') &&
+  if (process.platform === 'win32') {
+    // UNC/device and drive-unspecified paths require a separate native contract.
+    return /^[A-Za-z]:[\\/]/u.test(value) && !/[<>"|?*]/u.test(value) && !value.slice(2).includes(':') &&
       !value.split(/[\\/]/u).slice(1).some((part) => part === '' || part === '.' || part === '..' || /[ .]$/u.test(part) || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/iu.test(part)) &&
       win32.isAbsolute(value);
   }
-  // UNC/device and root-relative Windows spellings need a native contract, not lexical guessing.
   return value.startsWith('/') && !value.startsWith('//') && !value.includes('\\') && posix.isAbsolute(value) &&
     !value.split('/').slice(1).some((part) => part === '' || part === '.' || part === '..');
 }

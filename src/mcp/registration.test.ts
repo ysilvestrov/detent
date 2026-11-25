@@ -1,8 +1,9 @@
 import { describe, expect, test, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, copyFileSync, ftruncateSync, linkSync, mkdirSync, mkdtempSync, openSync, realpathSync, symlinkSync, writeFileSync, writeSync, closeSync, renameSync } from 'node:fs';
+import { chmodSync, copyFileSync, ftruncateSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, realpathSync, symlinkSync, writeFileSync, writeSync, closeSync, renameSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, relative, resolve } from 'node:path';
+import { projectIdFor, scopeHashFor, type ProjectBinding } from '../runtime/project-record.js';
 import { gitEnvironment, parseRegistration, readAdmission, type ProjectRegistration } from './registration.js';
 
 const DIGEST = 'a'.repeat(64);
@@ -15,12 +16,12 @@ function git(cwd: string, ...args: string[]): string {
 }
 const pathKey = (path: string): string => path.replaceAll('/', '\\').toLowerCase();
 
-function fixture() {
+function fixture(layout: 'ordinary' | 'separate' = 'ordinary') {
   const base = realpathSync.native(mkdtempSync(join(tmpdir(), 'detent-mcp-registration-')));
   const main = join(base, 'main');
   const linked = join(base, 'linked');
   mkdirSync(main);
-  git(main, 'init', '-q', '-b', 'main');
+  git(main, 'init', '-q', '-b', 'main', ...(layout === 'separate' ? ['--separate-git-dir=' + join(base, 'metadata')] : []));
   writeFileSync(join(main, 'file.txt'), 'fixture\n');
   git(main, 'add', '.');
   git(main, 'commit', '-q', '-m', 'fixture');
@@ -44,6 +45,78 @@ function fixture() {
   writeFileSync(registrationPath, JSON.stringify(registration));
   return { base, main, linked, registrationPath, registration };
 }
+
+function protectedFixture(layout: 'ordinary' | 'separate' = 'ordinary') {
+  const f = fixture(layout);
+  const { dev, ino } = lstatSync(f.registration.gitCommonDir, { bigint: true });
+  const binding: ProjectBinding = { mainRoot: f.main, gitCommonDir: f.registration.gitCommonDir,
+    gitCommonIdentity: { dev: String(dev), ino: String(ino) }, gitExecutable };
+  const scope = { hosts: ['codex-cli' as const], nodeExecutable: realpathSync.native(process.execPath) };
+  writeFileSync(f.registrationPath, JSON.stringify({
+    ...f.registration, ...binding, schemaVersion: 2, projectId: projectIdFor(binding),
+    scopes: [{ ...identity, ...scope, source: 'interactive-user', scopeHash: scopeHashFor(binding, f.registration.capabilities[0]!, scope) }],
+    cleanupPending: [], revokedAt: null,
+  }));
+  return f;
+}
+
+function pointGitFile(root: string, target: string): void {
+  const fd = openSync(join(root, '.git'), 'r+');
+  try {
+    ftruncateSync(fd, 0);
+    writeSync(fd, 'gitdir: ' + target + '\n');
+  } finally { closeSync(fd); }
+}
+
+describe('protected checkout metadata admission', () => {
+  test.each(['ordinary', 'separate'] as const)('admits %s main and linked checkouts with canonical pointers', async (layout) => {
+    const f = protectedFixture(layout);
+    await expect(readAdmission(f.registrationPath, f.main, identity)).resolves.toMatchObject({ root: f.main });
+    await expect(readAdmission(f.registrationPath, f.linked, identity)).resolves.toMatchObject({ root: f.linked });
+    const gitDir = git(f.linked, 'rev-parse', '--absolute-git-dir');
+    pointGitFile(f.linked, relative(f.linked, gitDir));
+    await expect(readAdmission(f.registrationPath, f.linked, identity)).resolves.toMatchObject({ root: f.linked });
+  });
+
+  test('rejects a changed separate main pointer whose target Git normalizes to the same directory', async () => {
+    const f = protectedFixture('separate');
+    await expect(readAdmission(f.registrationPath, f.main, identity)).resolves.toMatchObject({ root: f.main });
+    pointGitFile(f.main, f.registration.gitCommonDir + '/../metadata');
+    await expect(readAdmission(f.registrationPath, f.main, identity)).rejects.toThrow(/\.git file pointer.*canonical/i);
+  });
+
+  test('rejects a changed linked pointer whose target Git normalizes to the same directory', async () => {
+    const f = protectedFixture();
+    const gitDir = git(f.linked, 'rev-parse', '--absolute-git-dir');
+    await expect(readAdmission(f.registrationPath, f.linked, identity)).resolves.toMatchObject({ root: f.linked });
+    pointGitFile(f.linked, gitDir + '/../linked');
+    await expect(readAdmission(f.registrationPath, f.linked, identity)).rejects.toThrow(/\.git file pointer.*canonical/i);
+  });
+
+  test('rejects a changed linked commondir that gained another hard link', async () => {
+    const f = protectedFixture();
+    const gitDir = git(f.linked, 'rev-parse', '--absolute-git-dir');
+    await expect(readAdmission(f.registrationPath, f.linked, identity)).resolves.toMatchObject({ root: f.linked });
+    linkSync(join(gitDir, 'commondir'), join(f.base, 'commondir-copy'));
+    await expect(readAdmission(f.registrationPath, f.linked, identity)).rejects.toThrow(/commondir.*single-link/i);
+  });
+
+  test('rechecks the private linked Git directory’s backlink on each admission', async () => {
+    const f = protectedFixture();
+    await expect(readAdmission(f.registrationPath, f.linked, identity)).resolves.toMatchObject({ root: f.linked });
+    const sibling = join(f.base, 'linked sibling');
+    git(f.main, 'worktree', 'add', '-q', '-b', 'sibling', sibling);
+    pointGitFile(f.linked, git(sibling, 'rev-parse', '--absolute-git-dir'));
+    await expect(readAdmission(f.registrationPath, f.linked, identity)).rejects.toThrow(/linked Git backlink/i);
+  });
+
+  test('keeps the manual v1 admission behavior for a linked commondir with another hard link', async () => {
+    const f = fixture();
+    const gitDir = git(f.linked, 'rev-parse', '--absolute-git-dir');
+    linkSync(join(gitDir, 'commondir'), join(f.base, 'commondir-copy'));
+    await expect(readAdmission(f.registrationPath, f.linked, identity)).resolves.toMatchObject({ root: f.linked });
+  });
+});
 
 describe('registration admission', () => {
   test('allows two digests of one version and admits only the selected executable', async () => {

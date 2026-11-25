@@ -85,3 +85,9 @@
 
 
 Owner-поправка 2026-11-23: в основній специфікації й docs/specs/2026-11/2026-11-23-project-consent-amendment.md схвалено спільну область згоди для локальних Codex-клієнтів. Описані тут v2 Scope/ProjectBinding API є поточним snapshot ядра; новий consumer-scope та окремі readiness metadata реалізує завершальний план до будь-якого product grant. Чотири foundation tasks не надають native прав і лишаються чинними. Fresh install consent, actual native proof, managed deny і pending denial збережені.
+
+## Уточнення після наскрізного рев’ю фундаменту (2026-11-24)
+
+Одна хвиля виправлень перед завершальним integration plan охоплює findings із foundation-review.md. До дозволених файлів додаються src/mcp/registration.ts і registration.test.ts для protected-v2 raw metadata/admitted checkout association; за потреби один вузький спільний helper Git metadata у src/mcp/ для discovery та admission. Manual v1 лишається без змін. Це виправлення поведінки захищеної прив’язки, не новий permission surface.
+
+Перевірка index має врахувати case aliases фізичного destination, зокрема відсутній файл, і зупинятися при неоднозначності; не прирівнювати різні об’єкти case-sensitive directory. Pin TOML перевіряється лексично для поточної локальної платформи, фізичну canonicalization доводить caller. Додати IDE як consumer без нового host id або readiness-обіцянки та перевірити installed instructions у трьох IDE сценаріях. Прийняті minor fixes: dry-run tracked conflict, точна AGY permission guidance, author wording, marker-token boundary та два portability/chooser tests. Shared version grammar consolidation і Git autocrlf settings лишаються поза хвилею.

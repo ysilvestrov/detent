@@ -4,7 +4,7 @@
 import { describe, test, expect } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -57,10 +57,18 @@ const AGENTS_RULE = `6. **The reviewer is not the author.** Before a PR, and bef
    \`{author:"codex",kind:"spec",path,revision:"HEAD"}\`; code arguments
    \`{author:"codex",kind:"code",base,head:"HEAD"}\`, with base defaulting to \`baseBranch\` in \`detent.json\`.
    Use requested refs unchanged in Codex MCP arguments: a requested spec commit goes in \`revision\`, and requested code refs go in \`base\` and \`head\`. Only unspecified revision/head default to \`HEAD\`; unspecified base defaults to \`baseBranch\` from \`detent.json\`. These examples are defaults, not fixed refs.
-   If unavailable, set up this checkout with \`detent install --agents --hosts codex-cli\` or
-   \`detent install --agents --hosts codex-desktop\` for this host and start a new session.
-   Take the marker and report from the completed response. No shell fallback or automatic paid
-   retry. In Antigravity, use \`npx -y @ysilvestrov/detent cross-review --author <id>\` (add
+   Codex CLI, Desktop, and IDE use the shared project MCP grant. Call the tool when available.
+   If the tool is missing, pause the review. Have the operator run setup in this checkout with
+   \`detent install --agents --hosts codex-cli\` for CLI or
+   \`detent install --agents --hosts codex-desktop\` for Desktop. For IDE, use one of those supported
+   setup routes for the shared project grant. The readiness target covers the selected CLI or Desktop
+   context. IDE readiness remains unverified. After successful setup, refresh the requesting client:
+   start a new Codex session in the same checkout. If the tool is still missing, report that it is
+   unavailable. If access is denied, respect the host decision and report the reason to the operator.
+   In both cases, leave the review pending. No shell fallback (including Node or npx) and no automatic
+   paid retry.
+   Take the marker and report from the completed response.
+   In Antigravity, use \`npx -y @ysilvestrov/detent cross-review --author <id>\` (add
    \`--spec <file>\` for a spec), --author agy on Gemini or --author claude on Claude.
    The protocol is in \`detent-cross-review\`. CI's \`detent pr-review\` complements this review;
    the rule of another family applies only to cross-review.\n`;
@@ -168,6 +176,17 @@ describe('install: first install', () => {
     expect(s.read('.agents/skills/detent-dev-cycle/SKILL.md')).not.toContain('cross-review --spec');
     for (const path of [...AGENTS_SKILLS, ...CLAUDE_SKILLS, 'AGENTS.md', 'CLAUDE.md']) {
       expect(s.read(path)).not.toMatch(/npx detent\b/);
+    }
+  }, E2E_TIMEOUT);
+  test('the delivered review skill and constitution give IDE a project MCP route even when the tool is missing or denied', async () => {
+    const s = setup();
+    expect(await s.run(['--agents'])).toBe(6);
+    for (const path of ['.agents/skills/detent-cross-review/SKILL.md', 'AGENTS.md']) {
+      const text = s.read(path);
+      expect(text).toMatch(/IDE[\s\S]*shared project MCP grant/);
+      expect(text).toMatch(/IDE[\s\S]*start a new Codex session.*same checkout/);
+      expect(text).toMatch(/denied[\s\S]*report the reason/);
+      expect(text).not.toContain('--hosts codex-ide');
     }
   }, E2E_TIMEOUT);
   test('both targets: the file tree, the copied skills, both blocks, detent.json, .gitignore and the output', async () => {
@@ -505,7 +524,10 @@ describe('install: explicit hosts and incomplete Codex setup', () => {
   test('noninteractive defaults deliver everything without selecting a host from PATH', async () => {
     const s = setup();
     s.putHome('bin/codex.exe', 'not executable');
-    s.env.PATH = `${join(s.home, 'bin')}${process.platform === 'win32' ? ';' : ':'}${s.env.PATH}`;
+    const pathKeys = Object.keys(s.env).filter((name) => process.platform === 'win32' ? name.toLowerCase() === 'path' : name === 'PATH');
+    const inheritedPath = s.env[pathKeys[0] ?? 'PATH'] ?? '';
+    for (const name of pathKeys) delete s.env[name];
+    s.env.PATH = `${join(s.home, 'bin')}${process.platform === 'win32' ? ';' : ':'}${inheritedPath}`;
     expect(await s.run([])).toBe(6);
     expect(s.tree()).toEqual(FULL_TREE);
     expect(s.out().join('\n')).toContain('no host selected');
@@ -518,7 +540,8 @@ describe('install: explicit hosts and incomplete Codex setup', () => {
     const s = setup();
     expect(await s.run(['--agents', '--hosts', 'agy'])).toBe(0);
     expect(s.read('.agents/skills/detent-cross-review/SKILL.md')).toContain('npx -y @ysilvestrov/detent cross-review --author <id>');
-    expect(s.out().join('\n')).toContain('manual');
+    expect(s.out().join('\n')).toContain('Handle any host approval manually for that exact invocation');
+    expect(s.out().join('\n')).toContain('--author agy on Gemini or --author claude on Claude');
     expect(s.tree()).not.toContain('CLAUDE.md');
   }, E2E_TIMEOUT);
   test.each(['codex-cli', 'codex-desktop'])('explicit %s and skip deliver files but do not configure permission', async (host) => {
@@ -554,7 +577,7 @@ describe('install: explicit hosts and incomplete Codex setup', () => {
     const choose = async (): Promise<never> => { throw new Error('unexpected chooser'); };
     expect(await s.run(['--help'], s.plain, choose)).toBe(0);
     expect(s.out()).toEqual([USAGE]);
-    expect(await s.run(['--hosts', 'codex-cli', '--dry-run'], s.repo, choose)).toBe(0);
+    expect(await s.run(['--dry-run'], s.repo, choose)).toBe(0);
     expect(s.tree()).toEqual([]);
   }, E2E_TIMEOUT);
   test.each([['--hosts', 'claude'], ['--hosts', 'agy,'], ['--permissions', 'no'], ['--permissions', 'apply']])('usage fails before Git and writes: %j', async (...args) => {
@@ -575,6 +598,56 @@ describe('install: explicit hosts and incomplete Codex setup', () => {
     expect(s.err().join('\n')).toContain('tracked');
     expect(await s.run(['--hosts', 'codex-desktop', '--permissions', 'apply', '--proposal', 'missing.json', '--expect-hash', 'a'.repeat(64)])).toBe(4);
     expect(s.snapshot()).toEqual(before);
+  }, E2E_TIMEOUT);
+  test('targeted Codex dry-run checks the tracked configuration before succeeding', async () => {
+    const s = setup();
+    s.putRepo('.codex/config.toml', '# tracked config\n');
+    expect(spawnSync('git', ['add', '--', '.codex/config.toml'], { cwd: s.repo, env: s.env }).status).toBe(0);
+    const before = s.snapshot();
+    expect(await s.run(['--agents', '--hosts', 'codex-cli', '--dry-run'])).toBe(4);
+    expect(s.err()).toEqual(['install: .codex/config.toml is tracked; nothing written']);
+    expect(s.snapshot()).toEqual(before);
+  }, E2E_TIMEOUT);
+  test.each([[], ['--hosts', 'agy'], ['--hosts', 'codex-cli', '--permissions', 'skip']])('delivery-only dry-run can preview tracked config checkout: %j', async (...args) => {
+    const s = setup();
+    s.putRepo('.codex/config.toml', '# tracked config\n');
+    expect(spawnSync('git', ['add', '--', '.codex/config.toml'], { cwd: s.repo, env: s.env }).status).toBe(0);
+    const before = s.snapshot();
+    expect(await s.run(['--agents', '--dry-run', ...args])).toBe(0);
+    expect(s.snapshot()).toEqual(before);
+  }, E2E_TIMEOUT);
+  test.skipIf(process.platform !== 'win32')('tracked case alias of the native Codex config conflicts before an Agents delivery', async () => {
+    const s = setup();
+    const tracked = '.CODEX/CONFIG.TOML';
+    s.putRepo(tracked, '# tracked alias\n');
+    expect(spawnSync('git', ['add', '--', tracked], { cwd: s.repo, env: s.env }).status).toBe(0);
+    expect(s.read('.codex/config.toml')).toBe('# tracked alias\n');
+    expect(s.tree()).toEqual([tracked]);
+    const before = s.snapshot();
+    expect(await s.run(['--agents', '--hosts', 'codex-cli'])).toBe(4);
+    expect(s.err()).toEqual(['install: .codex/config.toml is tracked; nothing written']);
+    expect(s.snapshot()).toEqual(before);
+  }, E2E_TIMEOUT);
+  test.skipIf(process.platform !== 'win32')('fails closed for a case-variant index entry with an absent destination', async () => {
+    const s = setup();
+    const tracked = '.CODEX/CONFIG.TOML';
+    s.putRepo(tracked, '# tracked then removed from disk\n');
+    expect(spawnSync('git', ['add', '--', tracked], { cwd: s.repo, env: s.env }).status).toBe(0);
+    unlinkSync(join(s.repo, tracked));
+    expect(s.tree()).toEqual([]);
+    expect(await s.run(['--agents', '--hosts', 'codex-cli'])).toBe(4);
+    expect(s.err()).toEqual(['install: cannot verify whether .codex/config.toml is tracked in this checkout; nothing written']);
+    expect(s.tree()).toEqual([]);
+  }, E2E_TIMEOUT);
+  test.skipIf(process.platform === 'win32' || process.platform === 'darwin')('allows delivery when the case-variant index entry and config are distinct objects', async () => {
+    const s = setup();
+    s.putRepo('.CODEX/CONFIG.TOML', '# tracked alternate spelling\n');
+    s.putRepo('.codex/config.toml', '# separate untracked config\n');
+    expect(spawnSync('git', ['add', '--', '.CODEX/CONFIG.TOML'], { cwd: s.repo, env: s.env }).status).toBe(0);
+    expect(await s.run(['--agents', '--hosts', 'codex-cli'])).toBe(6);
+    expect(s.read('.CODEX/CONFIG.TOML')).toBe('# tracked alternate spelling\n');
+    expect(s.read('.codex/config.toml')).toBe('# separate untracked config\n');
+    expect(s.tree()).toEqual([...AGENTS_SKILLS, '.CODEX/CONFIG.TOML', '.codex/config.toml', '.detent/manifest.json', '.gitignore', 'AGENTS.md', 'detent.json'].sort());
   }, E2E_TIMEOUT);
   test('tracked Codex config still conflicts when Git has an alternate index', async () => {
     const s = setup();

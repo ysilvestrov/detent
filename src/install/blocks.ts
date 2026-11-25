@@ -104,13 +104,24 @@ export function replaceAuthorLine(text: string, line: string): string {
 // these named fragments, keeping Codex's tool protocol separate from Antigravity's CLI.
 const CODEX_REF_DEFAULTS = 'Use requested refs unchanged in Codex MCP arguments: a requested spec commit goes in `revision`, and requested code refs go in `base` and `head`. Only unspecified revision/head default to `HEAD`; unspecified base defaults to `baseBranch` from `detent.json`. These examples are defaults, not fixed refs.';
 
+const CODEX_MCP_ROUTING = `Codex CLI, Desktop, and IDE use the shared project MCP grant. Call the tool when available.
+If the tool is missing, pause the review. Have the operator run setup in this checkout with
+\`detent install --agents --hosts codex-cli\` for CLI or
+\`detent install --agents --hosts codex-desktop\` for Desktop. For IDE, use one of those supported
+setup routes for the shared project grant. The readiness target covers the selected CLI or Desktop
+context. IDE readiness remains unverified. After successful setup, refresh the requesting client:
+start a new Codex session in the same checkout. If the tool is still missing, report that it is
+unavailable. If access is denied, respect the host decision and report the reason to the operator.
+In both cases, leave the review pending. No shell fallback (including Node or npx) and no automatic
+paid retry.`;
+
 const AGENTS_RUN_TEXT: Readonly<Record<string, string>> = {
   author: `<!-- detent:author begin -->
 In Codex, declare author:"codex" in the MCP arguments below.
 In Antigravity on a Gemini model, pass --author agy; on a Claude model, pass --author claude.
 The author identifies the model family that wrote the work, not the host application.
 <!-- detent:author end -->`,
-  review: `### Codex (CLI and Desktop)
+  review: `### Codex (CLI, Desktop, and IDE)
 
 Call the single tool \`cross_review\` on server \`detent\`. Default examples when no refs are requested:
 
@@ -119,12 +130,7 @@ Call the single tool \`cross_review\` on server \`detent\`. Default examples whe
 
 ${CODEX_REF_DEFAULTS}
 
-Use this MCP tool whenever it is available. No shell fallback: do not run cross-review through
-shell, Node, or npx in Codex, including after a denied or failed tool call.
-If the tool is unavailable, pause the review and set up this checkout with
-\`detent install --agents --hosts codex-cli\` for CLI or
-\`detent install --agents --hosts codex-desktop\` for Desktop. Refresh by starting a new session
-in this checkout, then use the tool. Setup does not itself complete a review.
+${CODEX_MCP_ROUTING}
 
 ### Antigravity (CLI only)
 
@@ -134,8 +140,8 @@ npx -y @ysilvestrov/detent cross-review --author <id> --spec <file>
 \`\`\`
 
 Use --author agy on Gemini or --author claude on Claude. Run in the background and wait for
-completion (up to 15 minutes). Pass only --author, never --reviewer; the CLI chooses an eligible
-reviewer of another family and falls back when one fails. Progress, errors and \`Report: <path>\`
+completion (up to 15 minutes). For reviewer selection, pass --author and omit --reviewer. The CLI
+chooses an eligible reviewer of another family and falls back when one fails. Progress, errors and \`Report: <path>\`
 go to stderr. Take the marker after \`PR marker: \` or \`Spec marker: \` from stdout.
 These background, stderr and exit-code instructions apply only to Antigravity's CLI.`,
   protocol: `## Results by host
@@ -161,9 +167,8 @@ retry before starting another paid review. No shell fallback after any MCP resul
    \`{author:"codex",kind:"spec",path,revision:"HEAD"}\`, where path is the committed spec's
    repository-relative path. Take the marker and report from the completed response.
    ${CODEX_REF_DEFAULTS}
-   If unavailable, set up this checkout with \`detent install --agents --hosts codex-cli\` or
-   \`detent install --agents --hosts codex-desktop\` for the current host and start a new session.
-   No shell fallback and no automatic paid retry; follow \`detent-cross-review\` for failures.
+   ${CODEX_MCP_ROUTING.replaceAll('\n', '\n   ')}
+   Follow \`detent-cross-review\` for failures.
    In Antigravity, run \`npx -y @ysilvestrov/detent cross-review --author <id> --spec <file>\`
    per \`detent-cross-review\` (--author agy on Gemini, --author claude on Claude).
    Fix or reject each finding with a reason. Put the returned \`Spec-review:\` line in the header
@@ -174,10 +179,9 @@ retry before starting another paid review. No shell fallback after any MCP resul
    \`{author:"codex",kind:"spec",path,revision:"HEAD"}\`; code arguments
    \`{author:"codex",kind:"code",base,head:"HEAD"}\`, with base defaulting to \`baseBranch\` in \`detent.json\`.
    ${CODEX_REF_DEFAULTS}
-   If unavailable, set up this checkout with \`detent install --agents --hosts codex-cli\` or
-   \`detent install --agents --hosts codex-desktop\` for this host and start a new session.
-   Take the marker and report from the completed response. No shell fallback or automatic paid
-   retry. In Antigravity, use \`npx -y @ysilvestrov/detent cross-review --author <id>\` (add
+   ${CODEX_MCP_ROUTING.replaceAll('\n', '\n   ')}
+   Take the marker and report from the completed response.
+   In Antigravity, use \`npx -y @ysilvestrov/detent cross-review --author <id>\` (add
    \`--spec <file>\` for a spec), --author agy on Gemini or --author claude on Claude.
    The protocol is in \`detent-cross-review\`. CI's \`detent pr-review\` complements this review;
    the rule of another family applies only to cross-review.`,
@@ -197,9 +201,7 @@ ${CODEX_REF_DEFAULTS}
 In Antigravity, run
 \`npx -y @ysilvestrov/detent cross-review --author <id> --spec <file>\` (--author agy on Gemini,
 --author claude on Claude); its background/exit-code protocol applies only to CLI.
-If Codex lacks the tool, set up this checkout with \`detent install --agents --hosts codex-cli\`
-or \`detent install --agents --hosts codex-desktop\` for this host, then start a new session.
-No shell fallback or automatic paid retry in Codex.
+${CODEX_MCP_ROUTING}
 
 The spec must be committed: the review is bound to the SHA. Once per spec; amendments after
 approval do not rerun it.
@@ -216,7 +218,7 @@ export function renderRunText(text: string, target: Target): string {
   let open: { key: string; start: number } | undefined;
   for (const line of lines(text)) {
     const marker = line.text.trim();
-    if (!marker.startsWith('<!-- detent:run')) continue;
+    if (!/^<!--\s*detent:run(?=\s|-->|$)/.test(marker)) continue;
     const match = /^<!-- detent:run ([a-z][a-z-]*) (begin|end) -->$/.exec(marker);
     const key = match?.[1];
     if (key === undefined || !Object.hasOwn(AGENTS_RUN_TEXT, key)) {

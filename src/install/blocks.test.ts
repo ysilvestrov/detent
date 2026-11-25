@@ -147,6 +147,11 @@ describe('renderRunText', () => {
     expect(render('plain\r\n', 'agents')).toBe('plain\r\n');
     expect(render(`top\r\n${review}\r\nbottom`, 'claude')).toBe(`top\r\n${review}\r\nbottom`);
   });
+  test('preserves runbook comments adjoining real run markers', () => {
+    const comment = '<!-- detent:runbook checkout setup -->\r\n';
+    expect(render(comment + review, 'agents')).toBe(comment + render(review, 'agents'));
+    expect(render(comment + review, 'claude')).toBe(comment + review);
+  });
   test('renders independent pairs while preserving every byte outside their marker lines', () => {
     const source = `top\r\n${review}\r\nmiddle\r\n<!-- detent:run spec begin -->\nold spec\n<!-- detent:run spec end -->\r\nbottom`;
     const result = render(source, 'agents');
@@ -172,6 +177,7 @@ describe('renderRunText', () => {
     '<!-- detent:run review begin -->\n<!-- detent:run spec begin -->\n<!-- detent:run review end -->\n<!-- detent:run spec end -->\n',
     '<!-- detent:run unknown begin -->\nx\n<!-- detent:run unknown end -->\n',
     '<!-- detent:run review start -->\n',
+    '<!-- detent:run-->\n',
   ])('rejects malformed shipped markers even for Claude: %s', (text) => {
     expect(() => render(text, 'claude')).toThrow('detent:run');
     expect(() => render(text, 'agents')).toThrow('detent:run');
