@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, test } from 'vitest';
-import { planCodexConfig, planConfigIgnore, type ServerPin } from './codex-config.js';
+import { planCodexConfig, planCodexConfigRestoration, planConfigIgnore, type ServerPin } from './codex-config.js';
 
 const windows = process.platform === 'win32';
 const protectedDir = windows ? 'C:/protected' : '/protected';
@@ -20,6 +20,43 @@ const revoked = fragment.replace('approval_mode = "approve"\n', '');
 const digest = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
 const setup = { mode: 'setup' as const, current: null, pin, ownedBlockHash: null, namespace: 'absent' as const, tracked: false };
 const existing = { ...setup, current: Buffer.from(fragment), ownedBlockHash: digest(fragment), namespace: 'detent' as const };
+
+describe('planCodexConfigRestoration', () => {
+  const previous = { pin, ownedBlockHash: digest(fragment) };
+  const before = '# foreign comment\r\n[foreign]\r\nkey = true\r\n\n';
+  const after = '[mcp_servers.other]\r\nname = "foreign"\r\n# retained\r\n';
+
+  test('restores a completely removed owned block only with absent namespace proof', () => {
+    const current = Buffer.from(before + after);
+    expect(planCodexConfig({ ...existing, current, namespace: 'absent' }).kind).toBe('needs-action');
+    expect(planCodexConfigRestoration({ previous, current, namespace: 'absent', tracked: false })).toEqual({
+      kind: 'change', beforeHash: digest(current), after: Buffer.from(before + after + '\n' + fragment), ownedBlockHash: digest(fragment),
+    });
+    expect(planCodexConfigRestoration({ previous, current, namespace: 'detent', tracked: false }).kind).toBe('needs-action');
+    expect(planCodexConfigRestoration({ previous: { pin, ownedBlockHash: 'f'.repeat(64) }, current, namespace: 'absent', tracked: false }).kind).toBe('needs-action');
+  });
+
+  test.each([revoked, fragment.replace('"approve"', '"prompt"')])('restores only the exact owned grant diff in %j', changed => {
+    const current = Buffer.from(before + changed + after);
+    expect(planCodexConfig({ ...existing, current }).kind).toBe('needs-action');
+    expect(planCodexConfigRestoration({ previous, current, namespace: 'detent', tracked: false })).toEqual({
+      kind: 'change', beforeHash: digest(current), after: Buffer.from(before + fragment + after), ownedBlockHash: digest(fragment),
+    });
+  });
+
+  test.each([
+    [revoked.replace('tool_timeout_sec = 930', 'tool_timeout_sec = 930\n# inside the block'), 'detent', 'needs-action'],
+    [fragment.replace('"approve"', '"deny"'), 'detent', 'needs-action'],
+    ['[mcp_servers.detent]\ncommand = "foreign"\n', 'absent', 'conflict'],
+  ] as const)('refuses ambiguous changes or a foreign namespace in %j', (text, namespace, kind) => {
+    expect(planCodexConfigRestoration({ previous, current: Buffer.from(text), namespace, tracked: false }).kind).toBe(kind);
+  });
+
+  test('requires a prior verified pin to reconstruct an exact managed fragment', () => {
+    const other = { ...previous, pin: { ...pin, node: protectedDir + '/different' } };
+    expect(planCodexConfigRestoration({ previous: other, current: Buffer.from(revoked), namespace: 'detent', tracked: false }).kind).toBe('needs-action');
+  });
+});
 
 describe('planCodexConfig', () => {
   test('plans the exact protected Node server and subordinate approval without writing', () => {

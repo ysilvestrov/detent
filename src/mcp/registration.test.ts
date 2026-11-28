@@ -60,11 +60,17 @@ function protectedFixture(layout: 'ordinary' | 'separate' = 'ordinary') {
   const scope: Scope = { consumerScope: 'codex-local-project', setupPolicy: 'standard-contract-v1', nodeExecutable: realpathSync.native(process.execPath) };
   const reviewer = { ...f.registration.capabilities[0]!.reviewers[0]!, provider: 'anthropic' as const, model: 'claude-haiku-5-5' as const };
   const capability = { ...identity, reviewers: [reviewer] };
+  const scopeHash = scopeHashFor(binding, capability, scope);
   const protectedRegistration = {
     ...f.registration, ...binding, schemaVersion: 2, projectId: projectIdFor(binding),
     capabilities: [capability],
-    scopes: [{ ...identity, ...scope, source: 'interactive-user', operatorAssumption: ':workspace', scopeHash: scopeHashFor(binding, capability, scope) }],
-    cleanupPending: [], revokedAt: null,
+    scopes: [{ ...identity, ...scope, source: 'interactive-user', operatorAssumption: ':workspace', scopeHash }],
+    cleanupPending: [], revokedAt: null, checkoutIntent: null,
+    checkoutReceipts: f.registration.worktrees.map(({ root }) => ({
+      root, pin: { ...identity, generation: '00000000-0000-4000-8000-000000000001' }, scopeHash,
+      verifiedRevision: 1, revokedAt: null, transactionId: 'c'.repeat(64),
+      ownedBlockHashes: { agents: null, claude: null, configIgnore: null, codexConfig: 'd'.repeat(64) }, approval: null,
+    })),
   };
   const registrationPath = projectRegistrationPath(f.base, binding);
   mkdirSync(dirname(registrationPath), { recursive: true });
@@ -96,7 +102,7 @@ describe('protected checkout metadata admission', () => {
     const bytes = JSON.stringify({
       ...f.registration, ...binding, schemaVersion: 2, projectId,
       scopes: [{ ...identity, hosts, nodeExecutable, source: 'interactive-user', scopeHash: createHash('sha256').update(legacyPreimage).digest('hex') }],
-      cleanupPending: [], revokedAt: null,
+      cleanupPending: [], revokedAt: null, checkoutReceipts: [], checkoutIntent: null,
     });
     const registrationPath = projectRegistrationPath(f.base, binding);
     mkdirSync(dirname(registrationPath), { recursive: true });

@@ -1,19 +1,37 @@
 import { join } from 'node:path';
 import { parseRegistrationFields, protectedAbsolutePath, type ProjectRegistration, type ProtectedCapability, type RuntimeIdentity } from '../mcp/registration.js';
-import { sha256 } from './contract.js';
+import type { Subject } from '../install/plan.js';
+import { safeComponent, sha256 } from './contract.js';
 
 type GitCommonIdentity = { dev: string; ino: string };
 export type ProjectBinding = Pick<ProjectRegistration, 'mainRoot' | 'gitCommonDir' | 'gitExecutable'> & { gitCommonIdentity: GitCommonIdentity };
 export type Scope = { consumerScope: 'codex-local-project'; setupPolicy: 'standard-contract-v1'; nodeExecutable: string };
 export type ConsentReceipt = { source: 'interactive-user' | 'native-host-approval'; operatorAssumption: ':workspace' };
 export type ScopeRecord = RuntimeIdentity & Scope & ConsentReceipt & { scopeHash: string };
+export type CheckoutStep = { subject: Subject | 'codexConfig'; path: string; beforeHash: string | null; afterHash: string | null };
+export type CheckoutPin = RuntimeIdentity & { generation: string };
+export type OwnedBlockHashes = { agents: string | null; claude: string | null; configIgnore: string | null; codexConfig: string };
+export type CheckoutIntentInput = { generation: string; steps: readonly CheckoutStep[]; ownedBlockHashes: OwnedBlockHashes };
+export type CheckoutReceipt = {
+  root: string; pin: CheckoutPin; scopeHash: string; verifiedRevision: number; revokedAt: number | null;
+  transactionId: string; ownedBlockHashes: OwnedBlockHashes; approval: ConsentReceipt | null;
+};
+export type CheckoutIntent = {
+  root: string; pin: CheckoutPin; scopeHash: string; startedRevision: number; revokedAt: number | null;
+  previousPin: CheckoutPin | null; previousReceiptHash: string | null; id: string;
+  steps: readonly CheckoutStep[]; completed: number; ownedBlockHashes: OwnedBlockHashes; approval: ConsentReceipt | null;
+};
 export type ProtectedRecord = Omit<ProjectRegistration, 'schemaVersion' | 'capabilities'> & ProjectBinding & {
   schemaVersion: 2; capabilities: ProtectedCapability[]; scopes: ScopeRecord[]; cleanupPending: string[]; revokedAt: number | null;
+  checkoutReceipts: CheckoutReceipt[]; checkoutIntent: CheckoutIntent | null;
 };
 
 const object = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 const lockPathKey = (path: string): string => process.platform === 'win32' ? path.toLowerCase() : path;
 const runtimeKey = ({ version, digest }: RuntimeIdentity): string => `${version}/${digest}`;
+const HASH = /^[a-f0-9]{64}$/;
+const GENERATION = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+const MAX_CHECKOUT_STEPS = 512;
 
 function exactKeys(value: Record<string, unknown>, keys: readonly string[], label: string): void {
   if (Object.keys(value).some(key => !keys.includes(key)) || keys.some(key => !Object.hasOwn(value, key))) {
@@ -53,6 +71,166 @@ export function parseConsentReceipt(value: unknown): ConsentReceipt {
   return { source: value.source, operatorAssumption: value.operatorAssumption };
 }
 
+function checkoutApproval(value: unknown): ConsentReceipt | null {
+  if (value === null) return null;
+  const receipt = parseConsentReceipt(value);
+  exactKeys(value as Record<string, unknown>, ['source', 'operatorAssumption'], 'checkout approval');
+  return receipt;
+}
+
+function hash(value: unknown, label: string): string {
+  if (typeof value !== 'string' || !HASH.test(value)) throw new Error(`invalid protected ${label} hash`);
+  return value;
+}
+
+function optionalHash(value: unknown, label: string): string | null {
+  return value === null ? null : hash(value, label);
+}
+
+function generation(value: unknown): string {
+  if (typeof value !== 'string' || !GENERATION.test(value)) throw new Error('invalid protected checkout generation');
+  return value;
+}
+
+function checkoutRevision(value: unknown, limit: number): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > limit) {
+    throw new Error('invalid protected checkout revision');
+  }
+  return value;
+}
+
+function blocks(value: unknown): OwnedBlockHashes {
+  if (!object(value)) throw new Error('invalid protected checkout owned blocks');
+  exactKeys(value, ['agents', 'claude', 'configIgnore', 'codexConfig'], 'checkout owned blocks');
+  return {
+    agents: optionalHash(value.agents, 'AGENTS block'), claude: optionalHash(value.claude, 'CLAUDE block'),
+    configIgnore: optionalHash(value.configIgnore, 'config ignore block'), codexConfig: hash(value.codexConfig, 'Codex config block'),
+  };
+}
+
+function checkoutPath(subject: unknown, path: string): subject is CheckoutStep['subject'] {
+  switch (subject) {
+    case 'block': return path === 'AGENTS.md' || path === 'CLAUDE.md';
+    case 'detentJson': return path === 'detent.json';
+    case 'gitignore': return path === '.gitignore';
+    case 'manifest': return path === '.detent/manifest.json';
+    case 'codexConfig': return path === '.codex/config.toml';
+    case 'skill': {
+      const [host, skills, name, ...rest] = path.split('/');
+      return (host === '.agents' || host === '.claude') && skills === 'skills' && typeof name === 'string'
+        && /^detent-[a-z][a-z0-9-]*$/.test(name) && rest.length > 0 && rest.every(safeComponent);
+    }
+    default: return false;
+  }
+}
+
+function checkoutSteps(value: unknown): CheckoutStep[] {
+  if (!Array.isArray(value) || value.length < 1 || value.length > MAX_CHECKOUT_STEPS) throw new Error('invalid protected checkout step count');
+  const paths = new Set<string>();
+  const steps = Array.from(value, (entry): CheckoutStep => {
+    if (!object(entry)) throw new Error('invalid protected checkout step');
+    exactKeys(entry, ['subject', 'path', 'beforeHash', 'afterHash'], 'checkout step');
+    const { path, subject } = entry;
+    if (typeof path !== 'string' || path.length > 512 || !checkoutPath(subject, path)) throw new Error('invalid protected checkout subject or path');
+    const key = path.toLowerCase();
+    if (paths.has(key)) throw new Error('duplicate protected checkout path');
+    paths.add(key);
+    const beforeHash = optionalHash(entry.beforeHash, 'checkout before');
+    const afterHash = optionalHash(entry.afterHash, 'checkout after');
+    if (afterHash === null && beforeHash !== null) throw new Error('checkout journal cannot delete an existing file');
+    return { subject, path, beforeHash, afterHash };
+  });
+  for (const path of paths) {
+    if (path.split('/').slice(0, -1).some((_, index, parts) => paths.has(parts.slice(0, index + 1).join('/')))) {
+      throw new Error('protected checkout path is also a file ancestor');
+    }
+  }
+  const native = steps.at(-1);
+  if (native?.subject !== 'codexConfig' || native.afterHash === null) throw new Error('protected checkout requires the Codex config as its final step');
+  return steps;
+}
+
+export function parseCheckoutIntentInput(value: unknown): CheckoutIntentInput {
+  if (!object(value)) throw new Error('invalid protected checkout intent input');
+  exactKeys(value, ['generation', 'steps', 'ownedBlockHashes'], 'checkout intent input');
+  return { generation: generation(value.generation), steps: checkoutSteps(value.steps), ownedBlockHashes: blocks(value.ownedBlockHashes) };
+}
+
+function checkoutPin(value: unknown, capabilities: readonly ProtectedCapability[]): CheckoutPin {
+  if (!object(value)) throw new Error('invalid protected checkout pin');
+  exactKeys(value, ['version', 'digest', 'generation'], 'checkout pin');
+  const pin = capabilities.find(item => item.version === value.version && item.digest === value.digest);
+  if (!pin) throw new Error('protected checkout pin has no matching capability');
+  return { version: pin.version, digest: pin.digest, generation: generation(value.generation) };
+}
+
+export function checkoutTransactionId(projectId: string, intent: Omit<CheckoutIntent, 'id' | 'completed'>): string {
+  const { root, pin, scopeHash, startedRevision, revokedAt, previousPin, previousReceiptHash, steps, ownedBlockHashes, approval } = intent;
+  return sha256(JSON.stringify(['detent-checkout-transaction-v1', projectId, root, pin, scopeHash, startedRevision, revokedAt,
+    previousPin, previousReceiptHash, steps, ownedBlockHashes, approval]));
+}
+
+export function checkoutReceiptHash(receipt: CheckoutReceipt | undefined): string | null {
+  return receipt === undefined ? null : sha256(JSON.stringify(receipt));
+}
+
+function checkoutState(value: Record<string, unknown>, record: Pick<ProtectedRecord, 'projectId' | 'enabled' | 'revision' | 'worktrees' | 'capabilities' | 'scopes' | 'revokedAt'>): Pick<ProtectedRecord, 'checkoutReceipts' | 'checkoutIntent'> {
+  const { projectId, enabled, revision, worktrees, capabilities, scopes, revokedAt } = record;
+  if (!Array.isArray(value.checkoutReceipts) || value.checkoutReceipts.length > worktrees.length) throw new Error('invalid protected checkout receipts');
+  const inventory = new Map(worktrees.map(tree => [tree.root, tree]));
+  const receipts = new Map<string, CheckoutReceipt>();
+  for (const entry of value.checkoutReceipts) {
+    if (!object(entry)) throw new Error('invalid protected checkout receipt');
+    exactKeys(entry, ['root', 'pin', 'scopeHash', 'verifiedRevision', 'revokedAt', 'transactionId', 'ownedBlockHashes', 'approval'], 'checkout receipt');
+    const root = protectedAbsolutePath(entry.root, 'checkout receipt root');
+    if (!inventory.has(root) || receipts.has(root)) throw new Error('invalid protected checkout receipt root');
+    const verifiedRevision = checkoutRevision(entry.verifiedRevision, revision);
+    const cutoff = entry.revokedAt === null ? null : checkoutRevision(entry.revokedAt, verifiedRevision - 1);
+    if (cutoff !== null && (revokedAt === null || cutoff > revokedAt)) throw new Error('invalid protected checkout receipt cutoff');
+    receipts.set(root, { root, pin: checkoutPin(entry.pin, capabilities), scopeHash: hash(entry.scopeHash, 'checkout scope'),
+      verifiedRevision, revokedAt: cutoff, transactionId: hash(entry.transactionId, 'checkout transaction'),
+      ownedBlockHashes: blocks(entry.ownedBlockHashes), approval: checkoutApproval(entry.approval) });
+  }
+  for (const tree of worktrees) {
+    if (tree.state !== 'active') continue;
+    const receipt = receipts.get(tree.root);
+    const scope = scopes.find(item => runtimeKey(item) === runtimeKey(tree));
+    if (!receipt || runtimeKey(receipt.pin) !== runtimeKey(tree) || receipt.revokedAt !== revokedAt || receipt.scopeHash !== scope?.scopeHash) {
+      throw new Error('active worktree has no matching verified checkout receipt');
+    }
+  }
+  const checkoutReceipts = [...receipts.values()];
+  const raw = value.checkoutIntent;
+  if (raw === null) return { checkoutReceipts, checkoutIntent: null };
+  if (!enabled || !object(raw)) throw new Error('invalid protected checkout intent');
+  exactKeys(raw, ['root', 'pin', 'scopeHash', 'startedRevision', 'revokedAt', 'previousPin', 'previousReceiptHash', 'id', 'steps', 'completed', 'ownedBlockHashes', 'approval'], 'checkout intent');
+  const root = protectedAbsolutePath(raw.root, 'checkout intent root');
+  const pin = checkoutPin(raw.pin, capabilities);
+  const tree = inventory.get(root);
+  const scope = scopes.find(item => runtimeKey(item) === runtimeKey(pin));
+  if (!scope || tree?.state !== 'pending' || runtimeKey(tree) !== runtimeKey(pin) || raw.scopeHash !== scope.scopeHash) {
+    throw new Error('protected checkout intent has no matching pending root, pin or scope');
+  }
+  const previous = receipts.get(root);
+  const previousPin = raw.previousPin === null ? null : checkoutPin(raw.previousPin, capabilities);
+  const previousReceiptHash = checkoutReceiptHash(previous);
+  if (JSON.stringify(previousPin) !== JSON.stringify(previous?.pin ?? null) || raw.previousReceiptHash !== previousReceiptHash) {
+    throw new Error('protected checkout intent does not match the previous receipt');
+  }
+  const startedRevision = checkoutRevision(raw.startedRevision, revision);
+  if (raw.revokedAt !== revokedAt || startedRevision <= (revokedAt ?? 0) || startedRevision <= (previous?.verifiedRevision ?? 0)) {
+    throw new Error('invalid protected checkout intent cutoff or starting revision');
+  }
+  const steps = checkoutSteps(raw.steps);
+  const completed = revision - startedRevision;
+  if (raw.completed !== completed || completed > steps.length) throw new Error('invalid protected checkout checkpoint');
+  const unsigned = { root, pin, scopeHash: scope.scopeHash, startedRevision, revokedAt, previousPin, previousReceiptHash,
+    steps, ownedBlockHashes: blocks(raw.ownedBlockHashes), approval: checkoutApproval(raw.approval) };
+  const id = checkoutTransactionId(projectId, unsigned);
+  if (raw.id !== id) throw new Error('invalid protected checkout transaction identity');
+  return { checkoutReceipts, checkoutIntent: { ...unsigned, id, completed } };
+}
+
 export function scopeHashFor(binding: ProjectBinding, capability: ProtectedCapability, scope: Scope): string {
   const projectId = projectIdFor(binding);
   const { dev, ino } = parseGitCommonIdentity(binding.gitCommonIdentity);
@@ -76,7 +254,7 @@ export function scopeHashFor(binding: ProjectBinding, capability: ProtectedCapab
 
 export function parseProtectedRecord(value: unknown): ProtectedRecord {
   if (!object(value)) throw new Error('invalid protected record');
-  exactKeys(value, ['schemaVersion', 'projectId', 'revision', 'enabled', 'mainRoot', 'gitCommonDir', 'gitCommonIdentity', 'gitExecutable', 'capabilities', 'worktrees', 'scopes', 'cleanupPending', 'revokedAt'], 'record');
+  exactKeys(value, ['schemaVersion', 'projectId', 'revision', 'enabled', 'mainRoot', 'gitCommonDir', 'gitCommonIdentity', 'gitExecutable', 'capabilities', 'worktrees', 'scopes', 'cleanupPending', 'revokedAt', 'checkoutReceipts', 'checkoutIntent'], 'record');
   if (value.schemaVersion !== 2) throw new Error('invalid protected schema version');
   const registration = { ...parseRegistrationFields(value, true), gitCommonIdentity: parseGitCommonIdentity(value.gitCommonIdentity) };
   if (registration.projectId !== projectIdFor(registration)) throw new Error('invalid protected project identity');
@@ -107,5 +285,6 @@ export function parseProtectedRecord(value: unknown): ProtectedRecord {
   if (value.revokedAt !== null && (!Number.isSafeInteger(value.revokedAt) || (value.revokedAt as number) < 1 || (value.revokedAt as number) > registration.revision)) {
     throw new Error('invalid protected revocation cutoff');
   }
-  return { ...registration, schemaVersion: 2, scopes, cleanupPending, revokedAt: value.revokedAt as number | null };
+  const record = { ...registration, schemaVersion: 2 as const, scopes, cleanupPending, revokedAt: value.revokedAt as number | null };
+  return { ...record, ...checkoutState(value, record) };
 }

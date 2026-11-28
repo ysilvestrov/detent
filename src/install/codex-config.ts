@@ -2,9 +2,10 @@ import { posix, win32 } from 'node:path';
 import { sha256 } from '../runtime/contract.js';
 
 export type ServerPin = { node: string; entrypoint: string; registration: string };
+type ConfigFailure = { kind: 'conflict' | 'needs-action'; reason: string };
 export type ConfigPlan =
   | { kind: 'change' | 'unchanged'; beforeHash: string | null; after: Buffer | null; ownedBlockHash: string | null }
-  | { kind: 'conflict' | 'needs-action'; reason: string };
+  | ConfigFailure;
 type Input = {
   mode: 'setup' | 'revoke'; current: Buffer | null; pin: ServerPin; ownedBlockHash: string | null;
   /** Trusted internal native proof for this exact project layer and previous file, never a CLI/proposal assertion. */
@@ -17,7 +18,7 @@ const IGNORE_BEGIN = '# detent:codex-config-ignore begin';
 const IGNORE_END = '# detent:codex-config-ignore end';
 const CROSS_REVIEW_TABLE = ['mcp_servers', 'detent', 'tools', 'cross_review'];
 const GRANT = 'approval_mode = "approve"';
-const failure = (reason: string, kind: 'conflict' | 'needs-action' = 'needs-action'): ConfigPlan => ({ kind, reason });
+const failure = (reason: string, kind: ConfigFailure['kind'] = 'needs-action'): ConfigFailure => ({ kind, reason });
 
 function result(current: Buffer | null, after: string | null, block: string | null): ConfigPlan {
   const bytes = after === null ? null : Buffer.from(after);
@@ -236,12 +237,8 @@ function findBlock(text: string, comments: Token[], begin: string, end: string):
   return { start, end: stop, text: text.slice(start, stop) };
 }
 
-/** Plans bytes only. A plan is neither native authority nor permission to delete a file. */
-export function planCodexConfig(input: Input): ConfigPlan {
-  if (input.tracked) return failure('project Codex config is tracked', 'conflict');
-  if (!Object.values(input.pin).every(validPath)) return failure('pin paths must be absolute, unambiguous file paths');
-  if (input.namespace === 'unknown') return failure('project namespace has no verified native proof');
-  const text = decode(input.current);
+function inspectConfig(current: Buffer | null): ConfigFailure | { text: string; parsed: Parsed; block: Block | null } {
+  const text = decode(current);
   if (text === null) return failure('config must be valid UTF-8 without a BOM');
   let parsed: Parsed;
   let block: Block | null;
@@ -255,6 +252,17 @@ export function planCodexConfig(input: Input): ConfigPlan {
   if (parsed.statements.some((statement) => statement.kind === 'array-table' && prefix(statement.path, CROSS_REVIEW_TABLE))) {
     return failure('detent namespace uses an incompatible array table', 'conflict');
   }
+  return { text, parsed, block };
+}
+
+/** Plans bytes only. A plan is neither native authority nor permission to delete a file. */
+export function planCodexConfig(input: Input): ConfigPlan {
+  if (input.tracked) return failure('project Codex config is tracked', 'conflict');
+  if (!Object.values(input.pin).every(validPath)) return failure('pin paths must be absolute, unambiguous file paths');
+  if (input.namespace === 'unknown') return failure('project namespace has no verified native proof');
+  const inspected = inspectConfig(input.current);
+  if ('kind' in inspected) return inspected;
+  const { text, parsed, block } = inspected;
   if (block === null) {
     if (input.ownedBlockHash !== null || input.namespace === 'detent') return failure('previously owned config block is missing');
     if (input.mode === 'revoke') return result(input.current, input.current === null ? null : text, null);
@@ -305,6 +313,58 @@ export function planCodexConfig(input: Input): ConfigPlan {
   for (const edit of edits.sort((a, b) => b.start - a.start)) next = next.slice(0, edit.start) + edit.value + next.slice(edit.end);
   const difference = next.length - text.length;
   return result(input.current, next, next.slice(block.start, block.end + difference));
+}
+
+type RestorationInput = Pick<Input, 'current' | 'namespace' | 'tracked'> & {
+  /** From the previous verified checkout receipt and its pinned runtime generation. */
+  previous: { ownedBlockHash: string; pin: ServerPin };
+};
+
+/** Proposes an exact restoration. The trusted caller needs fresh consent for the returned diff. */
+export function planCodexConfigRestoration(input: RestorationInput): ConfigPlan {
+  const { current, namespace, previous, tracked } = input;
+  if (tracked) return failure('project Codex config is tracked', 'conflict');
+  if (namespace !== 'absent' && namespace !== 'detent') return failure('project namespace has no verified native proof');
+  if (!/^[a-f0-9]{64}$/u.test(previous.ownedBlockHash) || !Object.values(previous.pin).every(validPath)) {
+    return failure('restoration requires a prior verified receipt and pin');
+  }
+  const inspected = inspectConfig(current);
+  if ('kind' in inspected) return inspected;
+  const { text, parsed, block } = inspected;
+  const matchesReceipt = (fragment: string): boolean => sha256(fragment) === previous.ownedBlockHash;
+  if (block === null) {
+    if (namespace !== 'absent') return failure('removed block requires an absent native namespace');
+    const lf = fragment(previous.pin);
+    const restored = [lf, lf.replaceAll('\n', '\r\n')].find(matchesReceipt);
+    if (restored === undefined) return failure('previous owned block cannot be reconstructed from its pin');
+    return result(current, append(text, restored), restored);
+  }
+  if (namespace !== 'detent') return failure('owned config namespace has no matching native proof');
+
+  const inside = parsed.statements.filter(statement => statement.start >= block.start && statement.end <= block.end);
+  const serverPath = ['mcp_servers', 'detent'];
+  const table = inside.find(statement => statement.kind === 'table' && samePath(statement.path, CROSS_REVIEW_TABLE));
+  const grant = inside.find(statement => statement.kind === 'assignment' && samePath(statement.path, [...CROSS_REVIEW_TABLE, 'approval_mode']));
+  const managed = Object.entries(fields(previous.pin));
+  if (!table || inside[0]?.kind !== 'table' || !samePath(inside[0].path, serverPath) || inside.length !== managed.length + 2 + Number(grant !== undefined)
+    || managed.some(([key, value]) => !inside.some(statement => statement.kind === 'assignment'
+      && samePath(statement.path, [...serverPath, key]) && statement.value !== undefined && text.slice(statement.value.start, statement.valueEnd) === value))) {
+    return failure('previous pinned server cannot be established inside the owned block');
+  }
+
+  let restored: string;
+  if (!grant) {
+    const newline = text.slice(table.start, table.end).endsWith('\r\n') ? '\r\n' : '\n';
+    restored = text.slice(block.start, table.end) + GRANT + newline + text.slice(table.end, block.end);
+  } else {
+    const value = grant.value;
+    if (!value || grant.valueEnd !== value.end || (value.text !== '"prompt"' && value.text !== '"approve"')) {
+      return failure('owned approval change cannot be reversed exactly');
+    }
+    restored = text.slice(block.start, value.start) + '"approve"' + text.slice(value.end, block.end);
+  }
+  if (!matchesReceipt(restored)) return failure('restored block differs from its protected receipt');
+  return result(current, text.slice(0, block.start) + restored + text.slice(block.end), restored);
 }
 
 /** The caller must still check the actual Git index and effective check-ignore result. */
