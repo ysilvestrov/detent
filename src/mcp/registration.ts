@@ -11,6 +11,8 @@ export { protectedAbsolutePath } from './git-metadata.js';
 export type ReviewerId = 'claude';
 export interface Reviewer { id: ReviewerId; executable: string; model?: string }
 export interface Capability { version: string; digest: string; reviewers: Reviewer[] }
+interface ProtectedReviewer extends Reviewer { provider: 'anthropic'; model: 'claude-haiku-5-5' }
+export interface ProtectedCapability extends Capability { reviewers: ProtectedReviewer[] }
 export interface RegisteredWorktree { root: string; configPath: string; version: string; digest: string; state: 'pending' | 'active' }
 export interface ProjectRegistration {
   schemaVersion: 1;
@@ -37,6 +39,8 @@ function remaining(options: AdmissionOptions): number | undefined {
 const VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)?(?:\+[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)?$/;
 const HASH = /^[a-f0-9]{64}$/;
 const object = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
+type RegistrationFields = Omit<ProjectRegistration, 'schemaVersion'>;
+type ProtectedRegistrationFields = Omit<RegistrationFields, 'capabilities'> & { capabilities: ProtectedCapability[] };
 
 function exactKeys(value: Record<string, unknown>, keys: readonly string[], label: string): void {
   if (Object.keys(value).some((key) => !keys.includes(key))) throw new Error(`invalid registration ${label}: unknown field`);
@@ -55,7 +59,9 @@ export function parseRegistration(value: unknown): ProjectRegistration {
   return { schemaVersion: 1, ...parseRegistrationFields(value) };
 }
 
-export function parseRegistrationFields(value: Record<string, unknown>, protectedPaths = false): Omit<ProjectRegistration, 'schemaVersion'> {
+export function parseRegistrationFields(value: Record<string, unknown>, protectedPaths: true): ProtectedRegistrationFields;
+export function parseRegistrationFields(value: Record<string, unknown>): RegistrationFields;
+export function parseRegistrationFields(value: Record<string, unknown>, protectedPaths = false): RegistrationFields {
   if (typeof value.projectId !== 'string' || !safeComponent(value.projectId)
     || !Number.isSafeInteger(value.revision) || (value.revision as number) < 1 || typeof value.enabled !== 'boolean') throw new Error('invalid registration identity');
   const parsePath = protectedPaths ? protectedAbsolutePath : absolutePath;
@@ -69,8 +75,15 @@ export function parseRegistrationFields(value: Record<string, unknown>, protecte
     exactKeys(entry, ['version', 'digest', 'reviewers'], 'capability');
     identityFields(entry, 'capability');
     if (!Array.isArray(entry.reviewers) || entry.reviewers.length === 0) throw new Error('invalid registration reviewers');
-    const reviewers = entry.reviewers.map((reviewer): Reviewer => {
+    const reviewers = entry.reviewers.map((reviewer): Reviewer | ProtectedReviewer => {
       if (!object(reviewer)) throw new Error('invalid registration reviewer');
+      if (protectedPaths) {
+        if (reviewer.provider !== 'anthropic') throw new Error('unsupported protected registration reviewer provider');
+        if (reviewer.id !== 'claude') throw new Error('unsupported protected registration reviewer ID');
+        if (reviewer.model !== 'claude-haiku-5-5') throw new Error('unsupported protected registration reviewer model');
+        exactKeys(reviewer, ['provider', 'id', 'executable', 'model'], 'protected reviewer');
+        return { provider: reviewer.provider, id: reviewer.id, executable: parsePath(reviewer.executable, 'reviewer executable'), model: reviewer.model };
+      }
       if (reviewer.model === undefined) exactKeys(reviewer, ['id', 'executable'], 'reviewer');
       else exactKeys(reviewer, ['id', 'executable', 'model'], 'reviewer');
       if (reviewer.id !== 'claude' || (reviewer.model !== undefined && (typeof reviewer.model !== 'string' || reviewer.model.length === 0))) throw new Error('invalid registration reviewer');
@@ -218,7 +231,8 @@ export async function readAdmission(registrationPath: string, cwd: string, ident
   if (worktree.version !== identity.version || worktree.digest !== identity.digest) throw new Error('runtime identity is not admitted for this worktree');
   if (registration.schemaVersion === 2) {
     const scope = registration.scopes.find((item) => item.version === identity.version && item.digest === identity.digest);
-    if (!scope || realpathSync.native(process.execPath) !== scope.nodeExecutable) throw new Error('running Node executable is outside the protected scope');
+    if (!scope) throw new Error('runtime identity has no approved project scope');
+    if (realpathSync.native(process.execPath) !== scope.nodeExecutable) throw new Error('running Node executable differs from the approved project scope');
     await checkedExecutable(scope.nodeExecutable, 'Node executable', true);
     await assertCommonIdentity(registration);
   }

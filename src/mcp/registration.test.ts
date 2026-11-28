@@ -1,9 +1,11 @@
 import { describe, expect, test, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, copyFileSync, ftruncateSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, realpathSync, symlinkSync, writeFileSync, writeSync, closeSync, renameSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { chmodSync, copyFileSync, ftruncateSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, symlinkSync, writeFileSync, writeSync, closeSync, renameSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, relative, resolve } from 'node:path';
-import { projectIdFor, scopeHashFor, type ProjectBinding } from '../runtime/project-record.js';
+import { dirname, join, relative, resolve } from 'node:path';
+import { projectIdFor, scopeHashFor, type ProjectBinding, type Scope } from '../runtime/project-record.js';
+import { projectRegistrationPath, withProjectWriter } from '../runtime/project-writer.js';
 import { gitEnvironment, parseRegistration, readAdmission, type ProjectRegistration } from './registration.js';
 
 const DIGEST = 'a'.repeat(64);
@@ -46,18 +48,28 @@ function fixture(layout: 'ordinary' | 'separate' = 'ordinary') {
   return { base, main, linked, registrationPath, registration };
 }
 
+function bindingFor(f: ReturnType<typeof fixture>): ProjectBinding {
+  const { dev, ino } = lstatSync(f.registration.gitCommonDir, { bigint: true });
+  return { mainRoot: f.main, gitCommonDir: f.registration.gitCommonDir,
+    gitCommonIdentity: { dev: String(dev), ino: String(ino) }, gitExecutable };
+}
+
 function protectedFixture(layout: 'ordinary' | 'separate' = 'ordinary') {
   const f = fixture(layout);
-  const { dev, ino } = lstatSync(f.registration.gitCommonDir, { bigint: true });
-  const binding: ProjectBinding = { mainRoot: f.main, gitCommonDir: f.registration.gitCommonDir,
-    gitCommonIdentity: { dev: String(dev), ino: String(ino) }, gitExecutable };
-  const scope = { hosts: ['codex-cli' as const], nodeExecutable: realpathSync.native(process.execPath) };
-  writeFileSync(f.registrationPath, JSON.stringify({
+  const binding = bindingFor(f);
+  const scope: Scope = { consumerScope: 'codex-local-project', setupPolicy: 'standard-contract-v1', nodeExecutable: realpathSync.native(process.execPath) };
+  const reviewer = { ...f.registration.capabilities[0]!.reviewers[0]!, provider: 'anthropic' as const, model: 'claude-haiku-5-5' as const };
+  const capability = { ...identity, reviewers: [reviewer] };
+  const protectedRegistration = {
     ...f.registration, ...binding, schemaVersion: 2, projectId: projectIdFor(binding),
-    scopes: [{ ...identity, ...scope, source: 'interactive-user', scopeHash: scopeHashFor(binding, f.registration.capabilities[0]!, scope) }],
+    capabilities: [capability],
+    scopes: [{ ...identity, ...scope, source: 'interactive-user', operatorAssumption: ':workspace', scopeHash: scopeHashFor(binding, capability, scope) }],
     cleanupPending: [], revokedAt: null,
-  }));
-  return f;
+  };
+  const registrationPath = projectRegistrationPath(f.base, binding);
+  mkdirSync(dirname(registrationPath), { recursive: true });
+  writeFileSync(registrationPath, JSON.stringify(protectedRegistration));
+  return { ...f, registrationPath, binding, protectedRegistration };
 }
 
 function pointGitFile(root: string, target: string): void {
@@ -69,6 +81,56 @@ function pointGitFile(root: string, target: string): void {
 }
 
 describe('protected checkout metadata admission', () => {
+  test('denies a valid legacy host scope and preserves its original bytes through the writer', async () => {
+    const f = fixture();
+    const binding = bindingFor(f);
+    const projectId = projectIdFor(binding);
+    const { dev, ino } = binding.gitCommonIdentity;
+    const { executable, model } = f.registration.capabilities[0]!.reviewers[0]!;
+    const hosts = ['codex-cli'];
+    const nodeExecutable = realpathSync.native(process.execPath);
+    const legacyPreimage = JSON.stringify([
+      'detent-cross-review-scope-v2', projectId, f.main, binding.gitCommonDir, [dev, ino], gitExecutable, nodeExecutable,
+      identity.version, identity.digest, hosts, [['claude', executable, model]],
+    ]);
+    const bytes = JSON.stringify({
+      ...f.registration, ...binding, schemaVersion: 2, projectId,
+      scopes: [{ ...identity, hosts, nodeExecutable, source: 'interactive-user', scopeHash: createHash('sha256').update(legacyPreimage).digest('hex') }],
+      cleanupPending: [], revokedAt: null,
+    });
+    const registrationPath = projectRegistrationPath(f.base, binding);
+    mkdirSync(dirname(registrationPath), { recursive: true });
+    writeFileSync(registrationPath, bytes);
+    await expect(readAdmission(registrationPath, f.main, identity)).rejects.toThrow(/protected registration/i);
+    await expect(withProjectWriter(f.base, binding, w => w.revoke(1))).rejects.toThrow(/protected registration/i);
+    expect(readFileSync(registrationPath, 'utf8')).toBe(bytes);
+  });
+
+  test.each([
+    ['strict policy', { setupPolicy: 'strict-v1' }, /setup policy/i],
+    ['prototype policy', { setupPolicy: 'prototype' }, /setup policy/i],
+    ['old scope hash', { scopeHash: 'e6840075cfc7f8a086b0d41d6a7c8be72c62f930067ecd8500490893a89ad689' }, /scope hash/i],
+    ['host evidence', { nativeProtectionVerified: true }, /scope.*unknown/i],
+  ] as const)('rejects %s in the protected record', async (_label, fields, error) => {
+    const f = protectedFixture();
+    const bytes = JSON.stringify({
+      ...f.protectedRegistration, scopes: [{ ...f.protectedRegistration.scopes[0], ...fields }],
+    });
+    writeFileSync(f.registrationPath, bytes);
+    await expect(readAdmission(f.registrationPath, f.main, identity)).rejects.toThrow(error);
+    await expect(withProjectWriter(f.base, f.binding, w => w.revoke(1))).rejects.toThrow(error);
+    expect(readFileSync(f.registrationPath, 'utf8')).toBe(bytes);
+  });
+
+  test('denies an unknown registration schema and preserves its original bytes', async () => {
+    const f = protectedFixture();
+    const bytes = JSON.stringify({ ...f.protectedRegistration, schemaVersion: 3 });
+    writeFileSync(f.registrationPath, bytes);
+    await expect(readAdmission(f.registrationPath, f.main, identity)).rejects.toThrow(/invalid registration record/i);
+    await expect(withProjectWriter(f.base, f.binding, w => w.revoke(1))).rejects.toThrow('unsupported protected registration schema');
+    expect(readFileSync(f.registrationPath, 'utf8')).toBe(bytes);
+  });
+
   test.each(['ordinary', 'separate'] as const)('admits %s main and linked checkouts with canonical pointers', async (layout) => {
     const f = protectedFixture(layout);
     await expect(readAdmission(f.registrationPath, f.main, identity)).resolves.toMatchObject({ root: f.main });
@@ -146,6 +208,14 @@ describe('registration admission', () => {
     expect(parseRegistration(f.registration)).toEqual(f.registration);
     expect(() => parseRegistration({ ...f.registration, approval: true })).toThrow(/registration/);
     expect(() => parseRegistration({ ...f.registration, worktrees: [...f.registration.worktrees, f.registration.worktrees[0]] })).toThrow(/duplicate|conflict/i);
+  });
+
+  test('manual v1 rejects a protected reviewer field', () => {
+    const f = fixture();
+    const capability = f.registration.capabilities[0]!;
+    const reviewer = { ...capability.reviewers[0]!, provider: 'anthropic' };
+    expect(() => parseRegistration({ ...f.registration, capabilities: [{ ...capability, reviewers: [reviewer] }] }))
+      .toThrow('invalid registration reviewer: unknown field');
   });
 
   test('admits only the exact active main or linked worktree root', async () => {
