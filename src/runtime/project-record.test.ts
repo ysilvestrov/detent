@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 import { parseRegistration, readAdmission, type Capability, type ProjectRegistration, type ProtectedCapability } from '../mcp/registration.js';
-import { parseProtectedRecord, projectIdFor, scopeHashFor, type ProjectBinding, type ProtectedRecord, type Scope } from './project-record.js';
+import { checkoutTransactionId, parseProtectedRecord, projectIdFor, scopeHashFor, type CheckoutIntent, type CheckoutReceipt, type ProjectBinding, type ProtectedRecord, type Scope } from './project-record.js';
 
 const identity = { version: '1.2.3', digest: 'a'.repeat(64) };
 const paths = process.platform === 'win32'
@@ -18,15 +18,40 @@ const binding: ProjectBinding = {
 const capability = { ...identity, reviewers: [{ provider: 'anthropic' as const, id: 'claude' as const, executable: paths.reviewer, model: 'claude-haiku-5-5' as const }] };
 const scope: Scope = { consumerScope: 'codex-local-project', setupPolicy: 'standard-contract-v1', nodeExecutable: paths.nodeExecutable };
 const approval = { source: 'interactive-user' as const, operatorAssumption: ':workspace' as const };
+const generation = '00000000-0000-4000-8000-000000000001';
+const ownedBlockHashes = { agents: null, claude: null, configIgnore: null, codexConfig: 'c'.repeat(64) };
+const inertCheckoutReceipt = (root: string, scopeHash: string, verifiedRevision: number): CheckoutReceipt => ({
+  root, pin: { ...identity, generation }, scopeHash, verifiedRevision, revokedAt: null, transactionId: 'd'.repeat(64), ownedBlockHashes, approval,
+});
 
 function record(): ProtectedRecord {
+  const scopeHash = scopeHashFor(binding, capability, scope);
   return {
     ...binding, schemaVersion: 2, projectId: projectIdFor(binding), revision: 3, enabled: true,
     capabilities: [structuredClone(capability)],
     worktrees: [{ root: paths.mainRoot, configPath: join(paths.mainRoot, '.codex', 'config.toml'), ...identity, state: 'active' }],
-    scopes: [{ ...identity, ...scope, scopeHash: scopeHashFor(binding, capability, scope), ...approval }],
-    cleanupPending: [], revokedAt: null,
+    scopes: [{ ...identity, ...scope, scopeHash, ...approval }], cleanupPending: [], revokedAt: null,
+    checkoutReceipts: [inertCheckoutReceipt(paths.mainRoot, scopeHash, 3)], checkoutIntent: null,
   };
+}
+
+function pendingIntent() {
+  const recordValue = record();
+  recordValue.revision = 4;
+  recordValue.worktrees[0]!.state = 'pending';
+  const receipt = recordValue.checkoutReceipts[0]!;
+  const unsigned = {
+    root: receipt.root, pin: { ...receipt.pin, generation: '00000000-0000-4000-8000-000000000002' }, scopeHash: receipt.scopeHash,
+    startedRevision: 4, revokedAt: null, previousPin: receipt.pin,
+    previousReceiptHash: createHash('sha256').update(JSON.stringify(receipt)).digest('hex'),
+    steps: [
+      { subject: 'gitignore' as const, path: '.gitignore', beforeHash: null, afterHash: 'e'.repeat(64) },
+      { subject: 'codexConfig' as const, path: '.codex/config.toml', beforeHash: 'd'.repeat(64), afterHash: 'f'.repeat(64) },
+    ],
+    ownedBlockHashes, approval: null,
+  };
+  const intent = { ...unsigned, id: checkoutTransactionId(recordValue.projectId, unsigned), completed: 0 };
+  return { recordValue: { ...recordValue, checkoutIntent: intent }, intent };
 }
 
 describe('protected project scope hashing', () => {
@@ -120,6 +145,7 @@ describe('protected project records', () => {
     value.worktrees.push({ root: offline, configPath: join(offline, '.codex', 'config.toml'), ...identity, state: 'pending' });
     value.cleanupPending = [offline];
     value.revokedAt = 1;
+    value.checkoutReceipts[0]!.revokedAt = 1;
     expect(parseProtectedRecord(value)).toEqual(value);
     expect(() => parseRegistration(value)).toThrow(/registration/i);
   });
@@ -185,13 +211,18 @@ describe('protected project records', () => {
     ['relative cleanup', value => ({ ...value, cleanupPending: ['repo'] })],
     ['nonarray scopes', value => ({ ...value, scopes: {} })],
     ['nonarray cleanup', value => ({ ...value, cleanupPending: {} })],
+    ['active root with no verification receipt', value => ({ ...value, checkoutReceipts: [] })],
+    ['active root with revoked receipt', value => ({ ...value, revokedAt: 2 })],
+    ['active root under different consent', value => ({ ...value, checkoutReceipts: [{ ...value.checkoutReceipts[0], scopeHash: 'f'.repeat(64) }] })],
+    ['receipt root outside inventory', value => ({ ...value, checkoutReceipts: [{ ...value.checkoutReceipts[0], root: join(paths.mainRoot, 'unknown') }] })],
+    ['unknown receipt field', value => ({ ...value, checkoutReceipts: [{ ...value.checkoutReceipts[0], verified: true }] })],
   ];
   test.each(invalid)('rejects %s through the protected parser', (_label, change) => {
     const value = change(record());
     expect(() => parseProtectedRecord(value)).toThrow();
   });
 
-  test.each(['gitCommonIdentity', 'scopes', 'cleanupPending', 'revokedAt', 'projectId'])('rejects missing required field %s', field => {
+  test.each(['gitCommonIdentity', 'scopes', 'cleanupPending', 'revokedAt', 'projectId', 'checkoutReceipts', 'checkoutIntent'])('rejects missing required field %s', field => {
     const value = { ...record() } as Record<string, unknown>;
     delete value[field];
     expect(() => parseProtectedRecord(value)).toThrow();
@@ -201,6 +232,35 @@ describe('protected project records', () => {
     const value = record();
     value.scopes[0]!.source = 'native-host-approval';
     expect(parseProtectedRecord(value)).toEqual(value);
+  });
+
+  test('round-trips a current intent and preserves earlier verified ownership', () => {
+    const { recordValue, intent } = pendingIntent();
+    expect(parseProtectedRecord(recordValue)).toEqual(recordValue);
+    expect(parseProtectedRecord({ ...recordValue, revision: 5, checkoutIntent: { ...intent, completed: 1 } })).toEqual({
+      ...recordValue, revision: 5, checkoutIntent: { ...intent, completed: 1 },
+    });
+  });
+
+  test('refuses a current intent after its prior owned receipt changes', () => {
+    const { recordValue } = pendingIntent();
+    recordValue.checkoutReceipts[0] = { ...recordValue.checkoutReceipts[0]!, ownedBlockHashes: { ...ownedBlockHashes, codexConfig: 'e'.repeat(64) } };
+    expect(() => parseProtectedRecord(recordValue)).toThrow(/previous receipt/i);
+  });
+
+  test.each<[string, (intent: CheckoutIntent) => object, RegExp]>([
+    ['arbitrary destination', intent => ({ ...intent, steps: [{ ...intent.steps[0], path: '../.gitignore' }, intent.steps[1]] }), /subject or path/i],
+    ['duplicate destination', intent => ({ ...intent, steps: [intent.steps[0], ...intent.steps] }), /duplicate/i],
+    ['config before other files', intent => ({ ...intent, steps: [...intent.steps].reverse() }), /final step/i],
+    ['foreign content field', intent => ({ ...intent, steps: [{ ...intent.steps[0], data: 'foreign config' }, intent.steps[1]] }), /unknown or missing/i],
+    ['generation traversal', intent => ({ ...intent, pin: { ...intent.pin, generation: '../other' } }), /generation/i],
+    ['unlinked previous pin', intent => ({ ...intent, previousPin: null }), /previous receipt/i],
+    ['old cutoff', intent => ({ ...intent, revokedAt: 1 }), /cutoff/i],
+    ['checkpoint with no revision', intent => ({ ...intent, completed: 1 }), /checkpoint/i],
+    ['changed step hash with original transaction ID', intent => ({ ...intent, steps: [{ ...intent.steps[0], afterHash: 'a'.repeat(64) }, intent.steps[1]] }), /transaction identity/i],
+  ])('rejects %s in checkout intent', (_name, change, error) => {
+    const { recordValue, intent } = pendingIntent();
+    expect(() => parseProtectedRecord({ ...recordValue, checkoutIntent: change(intent) })).toThrow(error);
   });
 });
 
@@ -220,13 +280,14 @@ function gitFixture() {
   };
   const fixtureCapability = { ...capability, reviewers: [{ ...capability.reviewers[0]!, executable: realpathSync.native(reviewer) }] };
   const fixtureScope: Scope = { ...scope, nodeExecutable: realpathSync.native(process.execPath) };
+  const scopeHash = scopeHashFor(fixtureBinding, fixtureCapability, fixtureScope);
   const registration: ProtectedRecord = {
     ...fixtureBinding,
     schemaVersion: 2, projectId: projectIdFor(fixtureBinding), revision: 1, enabled: true,
     capabilities: [fixtureCapability],
     worktrees: [{ root: fixtureBinding.mainRoot, configPath: join(fixtureBinding.mainRoot, '.codex', 'config.toml'), ...identity, state: 'active' }],
-    scopes: [{ ...identity, ...fixtureScope, scopeHash: scopeHashFor(fixtureBinding, fixtureCapability, fixtureScope), ...approval }],
-    cleanupPending: [], revokedAt: null,
+    scopes: [{ ...identity, ...fixtureScope, scopeHash, ...approval }], cleanupPending: [], revokedAt: null,
+    checkoutReceipts: [inertCheckoutReceipt(fixtureBinding.mainRoot, scopeHash, 1)], checkoutIntent: null,
   };
   const registrationPath = join(base, 'registration.json');
   writeFileSync(registrationPath, JSON.stringify(registration));
@@ -282,7 +343,8 @@ describe('protected snapshot admission', () => {
 
   test('reads the same real Git fixture through the unchanged manual v1 format', async () => {
     const f = gitFixture();
-    const { gitCommonIdentity: _metadata, scopes: _scopes, cleanupPending: _cleanup, revokedAt: _cutoff, ...fields } = f.registration;
+    const { gitCommonIdentity: _metadata, scopes: _scopes, cleanupPending: _cleanup, revokedAt: _cutoff,
+      checkoutReceipts: _receipts, checkoutIntent: _intent, ...fields } = f.registration;
     const manualCapability: Capability = { ...identity, reviewers: [{ id: 'claude', executable: f.fixtureCapability.reviewers[0]!.executable }] };
     const projected: ProjectRegistration = { ...fields, schemaVersion: 1, projectId: 'manual-v1', capabilities: [manualCapability] };
     writeFileSync(f.registrationPath, JSON.stringify(projected));

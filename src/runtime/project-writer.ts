@@ -1,15 +1,17 @@
 import { randomUUID } from 'node:crypto';
-import { lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ProtectedCapability, RuntimeIdentity } from '../mcp/registration.js';
 import { sha256 } from './contract.js';
-import { parseConsentReceipt, parseProtectedRecord, projectIdFor, scopeHashFor, type ConsentReceipt, type ProjectBinding, type ProtectedRecord, type Scope } from './project-record.js';
+import { checkoutReceiptHash, checkoutTransactionId, parseCheckoutIntentInput, parseConsentReceipt, parseProtectedRecord, projectIdFor, scopeHashFor, type CheckoutIntentInput, type CheckoutReceipt, type ConsentReceipt, type ProjectBinding, type ProtectedRecord, type Scope } from './project-record.js';
 import { protectedPath, withProtectedLock, type Locked, type WriterLease } from './protected-lock.js';
 
 export interface ProjectWriter {
   read(): ProtectedRecord | null;
-  prepare(expected: number | null, root: string, capability: ProtectedCapability, scope: Scope, freshConsent?: ConsentReceipt): ProtectedRecord;
-  activate(expected: number, root: string): ProtectedRecord;
+  assertCurrent(expected: number | null): void;
+  prepare(expected: number | null, root: string, capability: ProtectedCapability, scope: Scope, freshConsent?: ConsentReceipt, checkout?: CheckoutIntentInput): ProtectedRecord;
+  checkpoint(expected: number, root: string, step: number, assertCheckoutCurrent?: () => void): ProtectedRecord;
+  activate(expected: number, root: string, verified?: { transactionId: string; assertCheckoutCurrent(): void }): ProtectedRecord;
   revoke(expected: number): ProtectedRecord;
   cleaned(expected: number, root: string): ProtectedRecord;
 }
@@ -73,7 +75,7 @@ function writerFor(dataRoot: string, binding: ProjectBinding, lease: WriterLease
   function unchanged(): void {
     lease.assertOwned();
     const current = bytesAt(dataRoot, relative);
-    if (baseline === null ? current !== null : current === null || sha256(current) !== sha256(baseline)) conflict('registration bytes changed');
+    if (baseline === null ? current !== null : current === null || !baseline.equals(current)) conflict('registration bytes changed');
   }
   function expectedRevision(expected: number | null): void {
     unchanged();
@@ -90,17 +92,16 @@ function writerFor(dataRoot: string, binding: ProjectBinding, lease: WriterLease
     if (record.gitCommonIdentity.dev !== binding.gitCommonIdentity.dev
       || record.gitCommonIdentity.ino !== binding.gitCommonIdentity.ino) return 'Git common directory metadata identity';
   }
-  function publish(expected: number | null, proposal: ProtectedRecord): ProtectedRecord {
+  function publish(expected: number | null, proposal: ProtectedRecord, assertCheckoutCurrent?: () => void): ProtectedRecord {
     expectedRevision(expected);
-    const next = parseProtectedRecord(proposal);
-    if (snapshot !== null && JSON.stringify(next) === JSON.stringify(snapshot)) {
+    if (snapshot !== null && JSON.stringify(proposal) === JSON.stringify(snapshot)) {
       expectedRevision(expected);
       return copy(snapshot);
     }
-    next.revision = nextRevision(snapshot);
-    const validated = parseProtectedRecord(next);
+    const validated = parseProtectedRecord({ ...proposal, revision: nextRevision(snapshot) });
     const bytes = Buffer.from(JSON.stringify(validated));
     directory(dataRoot, parent);
+    assertCheckoutCurrent?.();
     expectedRevision(expected);
     const temporary = `${parent}/registration.${randomUUID()}.tmp`;
     lease.assertOwned();
@@ -108,10 +109,13 @@ function writerFor(dataRoot: string, binding: ProjectBinding, lease: WriterLease
     try {
       const staged = bytesAt(dataRoot, temporary);
       if (staged === null || sha256(staged) !== sha256(bytes)) conflict('temporary bytes changed');
+      const fd = openSync(protectedPath(dataRoot, temporary), 'r+');
+      try { fsyncSync(fd); } finally { closeSync(fd); }
       // Recheck every path, previous bytes and lease after staging, immediately
       // before the atomic replacement. Never restore an older grant on failure.
       const source = protectedPath(dataRoot, temporary);
       const destination = protectedPath(dataRoot, relative);
+      assertCheckoutCurrent?.();
       expectedRevision(expected);
       const finalStaged = bytesAt(dataRoot, temporary);
       if (finalStaged === null || sha256(finalStaged) !== sha256(bytes)) conflict('temporary bytes changed');
@@ -132,17 +136,19 @@ function writerFor(dataRoot: string, binding: ProjectBinding, lease: WriterLease
 
   return {
     read() { unchanged(); return copy(snapshot); },
-    prepare(expected, root, capability, scope, freshConsent) {
+    assertCurrent: expectedRevision,
+    prepare(expected, root, capability, scope, freshConsent, checkout) {
       expectedRevision(expected);
       const receipt = freshConsent === undefined ? undefined : parseConsentReceipt(freshConsent);
       const scopeHash = scopeHashFor(binding, capability, scope);
+      const proposed = checkout === undefined ? undefined : parseCheckoutIntentInput(checkout);
       let next: ProtectedRecord;
       if (snapshot === null) {
         if (receipt === undefined) throw new Error('fresh consent required for new registration');
         next = {
           mainRoot: binding.mainRoot, gitCommonDir: binding.gitCommonDir, gitCommonIdentity: binding.gitCommonIdentity,
           gitExecutable: binding.gitExecutable, schemaVersion: 2, projectId, revision: 1, enabled: true,
-          capabilities: [], worktrees: [], scopes: [], cleanupPending: [], revokedAt: null,
+          capabilities: [], worktrees: [], scopes: [], cleanupPending: [], revokedAt: null, checkoutReceipts: [], checkoutIntent: null,
         };
       } else {
         next = existing();
@@ -156,6 +162,17 @@ function writerFor(dataRoot: string, binding: ProjectBinding, lease: WriterLease
           next.gitExecutable = binding.gitExecutable;
           next.gitCommonIdentity = binding.gitCommonIdentity;
         }
+      }
+      if (next.checkoutIntent !== null) {
+        const intent = next.checkoutIntent;
+        if (!proposed || intent.root !== root || intent.scopeHash !== scopeHash || !samePin(intent.pin, capability)
+          || intent.pin.generation !== proposed.generation || JSON.stringify(intent.steps) !== JSON.stringify(proposed.steps)
+          || JSON.stringify(intent.ownedBlockHashes) !== JSON.stringify(proposed.ownedBlockHashes)
+          || (receipt !== undefined && JSON.stringify(receipt) !== JSON.stringify(intent.approval))) {
+          return conflict('another checkout transaction is pending');
+        }
+        expectedRevision(expected);
+        return next;
       }
       const previousScope = next.scopes.find(item => samePin(item, capability));
       const reusable = next.enabled && previousScope?.scopeHash === scopeHash;
@@ -179,9 +196,31 @@ function writerFor(dataRoot: string, binding: ProjectBinding, lease: WriterLease
       };
       if (snapshot === null) pending(binding.mainRoot);
       pending(root);
+      if (proposed) {
+        const previous = next.checkoutReceipts.find(item => item.root === root);
+        const intent = {
+          root, pin: { version: capability.version, digest: capability.digest, generation: proposed.generation }, scopeHash,
+          startedRevision: nextRevision(snapshot), revokedAt: next.revokedAt,
+          previousPin: previous?.pin ?? null, previousReceiptHash: checkoutReceiptHash(previous),
+          steps: proposed.steps, ownedBlockHashes: proposed.ownedBlockHashes, approval: receipt ?? null,
+        };
+        next.checkoutIntent = { ...intent, id: checkoutTransactionId(projectId, intent), completed: 0 };
+      }
       return publish(expected, next);
     },
-    activate(expected, root) {
+    checkpoint(expected, root, step, assertCheckoutCurrent) {
+      expectedRevision(expected);
+      const next = existing();
+      const changed = changedBinding(next);
+      if (changed !== undefined) conflict(`${changed} binding changed`);
+      const intent = next.checkoutIntent;
+      if (!intent || intent.root !== root || step !== intent.completed + 1 || step > intent.steps.length) {
+        return conflict('checkout checkpoint is not the next step of the current intent');
+      }
+      intent.completed = step;
+      return publish(expected, next, assertCheckoutCurrent);
+    },
+    activate(expected, root, verified) {
       expectedRevision(expected);
       const next = existing();
       const changed = changedBinding(next);
@@ -190,9 +229,21 @@ function writerFor(dataRoot: string, binding: ProjectBinding, lease: WriterLease
       const tree = next.worktrees.find(item => item.root === root);
       if (!tree) return conflict('worktree outside inventory');
       if (!next.scopes.some(item => samePin(item, tree))) conflict('worktree has no current scope');
+      const intent = next.checkoutIntent;
+      if (intent === null && verified === undefined && tree.state === 'active') return next;
+      if (!intent || intent.root !== root || intent.completed !== intent.steps.length || verified?.transactionId !== intent.id) {
+        return conflict('activation requires the complete verified checkout intent');
+      }
+      const receipt: CheckoutReceipt = {
+        root, pin: intent.pin, scopeHash: intent.scopeHash, verifiedRevision: nextRevision(snapshot), revokedAt: intent.revokedAt,
+        transactionId: intent.id, ownedBlockHashes: intent.ownedBlockHashes, approval: intent.approval,
+      };
+      next.checkoutReceipts = next.checkoutReceipts.filter(item => item.root !== root);
+      next.checkoutReceipts.push(receipt);
+      next.checkoutIntent = null;
       tree.state = 'active';
       next.cleanupPending = next.cleanupPending.filter(path => path !== tree.root);
-      return publish(expected, next);
+      return publish(expected, next, verified.assertCheckoutCurrent);
     },
     revoke(expected) {
       expectedRevision(expected);
@@ -200,6 +251,7 @@ function writerFor(dataRoot: string, binding: ProjectBinding, lease: WriterLease
       if (!next.enabled) { expectedRevision(expected); return next; }
       next.enabled = false;
       next.scopes = [];
+      next.checkoutIntent = null;
       next.worktrees.forEach(tree => { tree.state = 'pending'; });
       next.cleanupPending = next.worktrees.map(tree => tree.root);
       next.revokedAt = nextRevision(snapshot);
@@ -211,6 +263,7 @@ function writerFor(dataRoot: string, binding: ProjectBinding, lease: WriterLease
       expectedRevision(expected);
       const next = existing();
       if (!next.worktrees.some(tree => tree.root === root)) conflict('cleanup root outside inventory');
+      if (next.checkoutIntent !== null && next.cleanupPending.includes(root)) conflict('checkout transaction is pending');
       next.cleanupPending = next.cleanupPending.filter(path => path !== root);
       return publish(expected, next);
     },

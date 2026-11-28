@@ -1,0 +1,169 @@
+import { randomUUID } from 'node:crypto';
+import { closeSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { checkedNativePath } from '../mcp/git-metadata.js';
+import { sha256 } from '../runtime/contract.js';
+import type { CheckoutStep, ProtectedRecord } from '../runtime/project-record.js';
+import type { ProjectWriter } from '../runtime/project-writer.js';
+
+export type CheckoutEdit = Omit<CheckoutStep, 'afterHash'> & { after: Buffer | null };
+
+type Identity = { dev: bigint; ino: bigint };
+type File = { identity: Identity; hash: string; bytes: Buffer };
+type Edit = { key: string; path: string; after: Buffer | null; parents: string[]; file: File | null };
+const missing = (error: unknown): boolean => (error as NodeJS.ErrnoException).code === 'ENOENT';
+function conflict(message: string): never { throw new Error(`checkout journal conflict: ${message}`); }
+
+function sameIdentity(a: Identity | null, b: Identity | null): boolean {
+  return a === null || b === null ? a === b : a.dev === b.dev && a.ino === b.ino;
+}
+
+function nativeStat(path: string, kind: 'file' | 'directory') {
+  let stat;
+  try { stat = lstatSync(path, { bigint: true }); }
+  catch (error) { if (missing(error)) return null; throw error; }
+  if (stat.ino <= 0n || stat.dev < 0n || (kind === 'directory' ? !stat.isDirectory() : !stat.isFile() || stat.nlink !== 1n)) {
+    return conflict(`unsafe checkout ${kind} type, link or identity: ${path}`);
+  }
+  checkedNativePath(path, `checkout ${kind}`);
+  return stat;
+}
+
+function readFile(path: string): File | null {
+  const identity = nativeStat(path, 'file');
+  if (identity === null) return null;
+  const bytes = readFileSync(path);
+  if (!sameIdentity(identity, nativeStat(path, 'file'))) conflict(`checkout file identity changed: ${path}`);
+  return { identity, hash: sha256(bytes), bytes };
+}
+
+function parentsOf(path: string): string[] {
+  const parents = [dirname(path)];
+  while (dirname(parents[0]!) !== parents[0]) parents.unshift(dirname(parents[0]!));
+  return parents;
+}
+
+function inspectAttempt(writer: ProjectWriter, expected: number, root: string, edits: readonly CheckoutEdit[]) {
+  writer.assertCurrent(expected);
+  const record = writer.read();
+  const intent = record?.checkoutIntent;
+  if (!intent || intent.root !== root) return conflict('no current intent for this checkout');
+  if (intent.steps.length !== edits.length) return conflict('edit count does not match the current intent');
+  const checkout = checkedNativePath(root, 'checkout root');
+  const ancestors = new Map<string, Identity | null>();
+
+  function assertParents(parents: readonly string[]): void {
+    for (const parent of parents) {
+      if (!sameIdentity(ancestors.get(parent)!, nativeStat(parent, 'directory'))) conflict(`checkout ancestor changed: ${parent}`);
+    }
+  }
+  const plan = intent.steps.map(({ subject, path: key, beforeHash, afterHash }, index): Edit => {
+    const supplied = edits[index];
+    if (!supplied || supplied.subject !== subject || supplied.path !== key || supplied.beforeHash !== beforeHash
+      || (supplied.after !== null && !Buffer.isBuffer(supplied.after))) return conflict('edit key or old bytes do not match the current intent');
+    const after = supplied.after === null ? null : Buffer.from(supplied.after);
+    if ((after === null ? null : sha256(after)) !== afterHash || (after === null && beforeHash !== null)) {
+      return conflict('edit bytes do not match the current intent');
+    }
+    const path = join(checkout, key);
+    const parents = parentsOf(path);
+    for (const parent of parents) {
+      if (!ancestors.has(parent)) ancestors.set(parent, nativeStat(parent, 'directory'));
+    }
+    if (!ancestors.get(checkout)) return conflict('checkout root has no physical directory identity');
+    assertParents(parents);
+    const file = readFile(path);
+    const hash = file?.hash ?? null;
+    const isAfter = after === null ? file === null : file !== null && file.bytes.equals(after);
+    if (!isAfter && (index < intent.completed || hash !== beforeHash)) return conflict(`unexpected checkout bytes: ${key}`);
+    return { key, path, after, parents, file };
+  });
+
+  function assertEdit(edit: Edit, revision: number): void {
+    writer.assertCurrent(revision);
+    assertParents(edit.parents);
+    const observed = readFile(edit.path);
+    if (!sameIdentity(observed?.identity ?? null, edit.file?.identity ?? null)
+      || (observed !== null && !observed.bytes.equals(edit.file!.bytes))) conflict(`checkout bytes or identity changed: ${edit.key}`);
+    assertParents(edit.parents);
+    writer.assertCurrent(revision);
+  }
+
+  function write(edit: Edit, revision: number): void {
+    const after = edit.after;
+    if (after === null || edit.file?.bytes.equals(after)) return;
+    assertEdit(edit, revision);
+    for (const [index, parent] of edit.parents.entries()) {
+      if (ancestors.get(parent) !== null) continue;
+      writer.assertCurrent(revision);
+      assertParents(edit.parents.slice(0, index + 1));
+      mkdirSync(parent);
+      const created = nativeStat(parent, 'directory');
+      if (!created) return conflict(`created checkout ancestor is absent: ${parent}`);
+      ancestors.set(parent, created);
+    }
+
+    const temporary = join(dirname(edit.path), `.detent-checkout-${randomUUID()}.tmp`);
+    assertEdit(edit, revision);
+    let owned: Identity | undefined;
+    try {
+      const fd = openSync(temporary, 'wx', 0o600);
+      try {
+        owned = fstatSync(fd, { bigint: true });
+        writeFileSync(fd, after);
+        fsyncSync(fd);
+      } finally { closeSync(fd); }
+      const assertStaged = (): File => {
+        const staged = readFile(temporary);
+        if (!staged || !owned || !sameIdentity(staged.identity, owned) || !staged.bytes.equals(after)) return conflict('staged checkout file changed');
+        return staged;
+      };
+      assertParents(edit.parents);
+      assertStaged();
+      assertEdit(edit, revision);
+      const staged = assertStaged();
+      assertParents(edit.parents);
+      writer.assertCurrent(revision);
+      renameSync(temporary, edit.path);
+      edit.file = staged;
+    } finally {
+      try {
+        assertParents(edit.parents);
+        const remaining = owned === undefined ? null : readFile(temporary);
+        if (remaining && owned && sameIdentity(remaining.identity, owned) && remaining.bytes.equals(after)) unlinkSync(temporary);
+      } catch { /* An unproven temporary or replaced ancestor is left for repair. */ }
+    }
+  }
+
+  const assertAll = (revision: number): void => { for (const edit of plan) assertEdit(edit, revision); };
+  assertAll(expected);
+  return { record, intent, plan, write, assertEdit, assertAll };
+}
+
+// Trusted setup or repair recomputes the edits from the pinned package,
+// checkout and prior state. The intent indexes hashes and keeps TOML last.
+export function applyCheckoutJournal(writer: ProjectWriter, expected: number, root: string, edits: readonly CheckoutEdit[]): ProtectedRecord {
+  const attempt = inspectAttempt(writer, expected, root, edits);
+  let current = attempt.record;
+  for (const [index, edit] of attempt.plan.entries()) {
+    if (index < attempt.intent.completed) continue;
+    const revision = current.revision;
+    attempt.write(edit, revision);
+    current = writer.checkpoint(revision, root, index + 1, () => attempt.assertEdit(edit, revision));
+  }
+  attempt.assertAll(current.revision);
+  return current;
+}
+
+// The caller must freshly verify the exact native configuration, including
+// layer origins, trust and requirements. The coordinator guards the full byte
+// plan and physical ancestors across that await and registration publication.
+export async function verifyAndActivateCheckoutJournal(writer: ProjectWriter, expected: number, root: string, edits: readonly CheckoutEdit[], verify: () => Promise<boolean>): Promise<ProtectedRecord> {
+  const attempt = inspectAttempt(writer, expected, root, edits);
+  if (attempt.intent.completed !== attempt.intent.steps.length) return conflict('checkout intent is incomplete');
+  const assertCheckoutCurrent = () => attempt.assertAll(expected);
+  let verified: boolean;
+  try { verified = await verify(); } finally { assertCheckoutCurrent(); }
+  if (verified !== true) throw new Error('checkout native configuration was not verified');
+  return writer.activate(expected, root, { transactionId: attempt.intent.id, assertCheckoutCurrent });
+}
