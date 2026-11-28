@@ -5,10 +5,10 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
 import type { ClaudeReviewResult } from '../mcp/claude.js';
-import { gitEnvironment, readAdmission, type Capability } from '../mcp/registration.js';
+import { gitEnvironment, readAdmission } from '../mcp/registration.js';
 import type { PreparedReview } from '../mcp/input.js';
 import { serveMcp } from '../mcp/server.js';
-import { parseProtectedRecord, projectIdFor, type ProjectBinding, type ProtectedRecord, type Scope } from './project-record.js';
+import { parseProtectedRecord, projectIdFor, scopeHashFor, type ProjectBinding, type ProtectedRecord, type Scope } from './project-record.js';
 import { projectRegistrationPath, withProjectWriter, type ProjectWriter } from './project-writer.js';
 
 // Faults wrap real I/O; the writer has no testing hooks and all writes stay in owned fixtures.
@@ -53,6 +53,8 @@ vi.mock('node:fs', async importOriginal => {
 afterEach(() => { faults.afterTemporary = undefined; faults.afterRegistrationRead = undefined; faults.afterStagedRead = undefined; faults.failRename = false; });
 
 const pin = { version: '1.2.3', digest: 'a'.repeat(64) };
+const interactiveConsent = { source: 'interactive-user', operatorAssumption: ':workspace' } as const;
+const nativeConsent = { source: 'native-host-approval', operatorAssumption: ':workspace' } as const;
 function fixture() {
   const base = realpathSync.native(mkdtempSync(join(tmpdir(), 'detent-project-writer-')));
   const mainRoot = join(base, 'main');
@@ -66,8 +68,8 @@ function fixture() {
   const gitCommonDir = join(mainRoot, '.git');
   const { dev, ino } = lstatSync(gitCommonDir, { bigint: true });
   const binding: ProjectBinding = { mainRoot, gitCommonDir, gitCommonIdentity: { dev: String(dev), ino: String(ino) }, gitExecutable };
-  const capability: Capability = { ...pin, reviewers: [{ id: 'claude', executable: reviewer, model: 'test-model' }] };
-  const scope: Scope = { hosts: ['codex-cli'], nodeExecutable: realpathSync.native(process.execPath) };
+  const capability = { ...pin, reviewers: [{ provider: 'anthropic' as const, id: 'claude' as const, executable: reviewer, model: 'claude-haiku-5-5' as const }] };
+  const scope: Scope = { consumerScope: 'codex-local-project', setupPolicy: 'standard-contract-v1', nodeExecutable: realpathSync.native(process.execPath) };
   return { base, mainRoot, linked, dataRoot, binding, capability, scope, path: projectRegistrationPath(dataRoot, binding) };
 }
 type Fixture = ReturnType<typeof fixture>;
@@ -76,7 +78,7 @@ async function transact(f: Fixture, action: (writer: ProjectWriter) => unknown |
   expect(result.status).toBe('ok');
 }
 async function active(f: Fixture) {
-  await transact(f, w => { w.prepare(null, f.mainRoot, f.capability, f.scope, 'interactive-user'); w.activate(1, f.mainRoot); });
+  await transact(f, w => { w.prepare(null, f.mainRoot, f.capability, f.scope, interactiveConsent); w.activate(1, f.mainRoot); });
 }
 
 describe('project writer transitions', () => {
@@ -91,13 +93,13 @@ describe('project writer transitions', () => {
     const dataRoot = join(f.base, 'other-data');
     mkdirSync(dataRoot);
     await transact({ ...f, path: projectRegistrationPath(dataRoot, binding), dataRoot, binding }, w => {
-      const initial = w.prepare(null, f.mainRoot, f.capability, f.scope, 'interactive-user');
+      const initial = w.prepare(null, f.mainRoot, f.capability, f.scope, interactiveConsent);
       expect(initial).not.toHaveProperty('extra');
-      const next = w.prepare(initial.revision, f.mainRoot, other, scope, 'interactive-user');
+      const next = w.prepare(initial.revision, f.mainRoot, other, scope, interactiveConsent);
       expect(w.read()).toEqual(next);
       expect(next.scopes.find(entry => entry.version === other.version)).toEqual({
-        version: other.version, digest: other.digest, hosts: f.scope.hosts, nodeExecutable: f.scope.nodeExecutable,
-        scopeHash: expect.stringMatching(/^[a-f0-9]{64}$/), source: 'interactive-user',
+        version: other.version, digest: other.digest, ...f.scope,
+        scopeHash: scopeHashFor(binding, other, f.scope), ...interactiveConsent,
       });
     });
   });
@@ -106,7 +108,7 @@ describe('project writer transitions', () => {
     const f = fixture();
     const other = { ...f.capability, version: '2.0.0', digest: 'b'.repeat(64) };
     await active(f);
-    await transact(f, w => { w.prepare(2, f.linked, other, f.scope, 'interactive-user'); w.activate(3, f.linked); });
+    await transact(f, w => { w.prepare(2, f.linked, other, f.scope, interactiveConsent); w.activate(3, f.linked); });
     const metadata = f.binding.gitCommonDir;
     const oldStat = lstatSync(metadata, { bigint: true });
     const oldIdentity = { dev: String(oldStat.dev), ino: String(oldStat.ino) };
@@ -123,7 +125,7 @@ describe('project writer transitions', () => {
     await transact(f, w => {
       const before = readFileSync(f.path);
       expect(() => w.activate(4, f.mainRoot)).toThrow(/conflict.*metadata identity/i);
-      expect(() => w.prepare(4, f.mainRoot, f.capability, f.scope, 'interactive-user')).toThrow(/conflict.*metadata identity/i);
+      expect(() => w.prepare(4, f.mainRoot, f.capability, f.scope, interactiveConsent)).toThrow(/conflict.*metadata identity/i);
       expect(readFileSync(f.path)).toEqual(before);
       expect(w.revoke(4)).toMatchObject({ gitCommonIdentity: oldIdentity, revokedAt: 5, scopes: [], cleanupPending: [f.mainRoot, f.linked] });
       expect(w.cleaned(5, f.mainRoot).cleanupPending).toEqual([f.linked]);
@@ -131,7 +133,7 @@ describe('project writer transitions', () => {
     renameSync(join(f.base, 'owned-not-yet-online-git'), metadata);
     await transact(f, w => {
       expect(() => w.prepare(6, f.mainRoot, f.capability, f.scope)).toThrow(/consent/i);
-      const prepared = w.prepare(6, f.mainRoot, f.capability, f.scope, 'native-host-approval');
+      const prepared = w.prepare(6, f.mainRoot, f.capability, f.scope, nativeConsent);
       expect(prepared).toMatchObject({ gitCommonIdentity: newIdentity, revokedAt: 5, cleanupPending: [f.linked] });
       expect(prepared.scopes.map(s => s.version)).toEqual([pin.version]);
       expect(w.activate(7, f.mainRoot).worktrees.map(t => [t.version, t.state])).toEqual([[pin.version, 'active'], [other.version, 'pending']]);
@@ -158,7 +160,7 @@ describe('project writer transitions', () => {
     await transact(f, w => {
       expect(w.read()).toBeNull();
       expect(() => w.prepare(null, f.linked, f.capability, f.scope)).toThrow(/consent/i);
-      const pending = w.prepare(null, f.linked, f.capability, f.scope, 'interactive-user');
+      const pending = w.prepare(null, f.linked, f.capability, f.scope, interactiveConsent);
       expect(pending.revision).toBe(1);
       expect(pending.worktrees).toEqual([
         { root: f.mainRoot, configPath: join(f.mainRoot, '.codex', 'config.toml'), ...pin, state: 'pending' },
@@ -171,17 +173,29 @@ describe('project writer transitions', () => {
     });
   });
 
+  test.each([
+    [{ source: 'interactive-user' }, /operator assumption/i],
+    [{ source: 'native-host-approval', operatorAssumption: 'custom' }, /operator assumption/i],
+    [{ source: 'proposal-hash', operatorAssumption: ':workspace' }, /consent source/i],
+  ] as const)('requires complete approval attribution before creating a record (%j)', async (consent, error) => {
+    const f = fixture();
+    await transact(f, w => {
+      expect(() => w.prepare(null, f.mainRoot, f.capability, f.scope, consent as typeof interactiveConsent)).toThrow(error);
+      expect(w.read()).toBeNull();
+    });
+  });
+
   test('protects all returned objects and input references from changing the transaction', async () => {
     const f = fixture();
     await transact(f, w => {
-      const pending = w.prepare(null, f.mainRoot, f.capability, f.scope, 'interactive-user');
-      pending.worktrees[0]!.state = 'active'; pending.scopes[0]!.hosts.push('codex-desktop');
+      const pending = w.prepare(null, f.mainRoot, f.capability, f.scope, interactiveConsent);
+      pending.worktrees[0]!.state = 'active'; pending.scopes[0]!.nodeExecutable = 'mutated';
       const first = w.read()!;
-      first.capabilities[0]!.reviewers[0]!.model = 'mutated';
-      f.scope.hosts.push('codex-desktop'); f.capability.reviewers[0]!.model = 'input-mutated';
+      first.capabilities[0]!.reviewers[0]!.executable = 'mutated';
+      f.scope.nodeExecutable = 'input-mutated'; f.capability.reviewers[0]!.executable = 'input-mutated';
       expect(w.read()!.worktrees[0]!.state).toBe('pending');
-      expect(w.read()!.scopes[0]!.hosts).toEqual(['codex-cli']);
-      expect(w.read()!.capabilities[0]!.reviewers[0]!.model).toBe('test-model');
+      expect(w.read()!.scopes[0]!.nodeExecutable).toBe(realpathSync.native(process.execPath));
+      expect(w.read()!.capabilities[0]!.reviewers[0]!.executable).toBe(join(f.base, 'owned-inert-reviewer.exe'));
       expect(w.activate(1, f.mainRoot).revision).toBe(2);
     });
   });
@@ -189,7 +203,7 @@ describe('project writer transitions', () => {
   test('does not advance identical pending prepare, active activate, or disabled revoke; rejects stale repeats', async () => {
     const f = fixture();
     await transact(f, w => {
-      const pending = w.prepare(null, f.mainRoot, f.capability, f.scope, 'interactive-user');
+      const pending = w.prepare(null, f.mainRoot, f.capability, f.scope, interactiveConsent);
       expect(w.prepare(1, f.mainRoot, f.capability, f.scope)).toEqual(pending);
       expect(() => w.prepare(null, f.mainRoot, f.capability, f.scope)).toThrow(/conflict.*revision/i);
       const activated = w.activate(1, f.mainRoot);
@@ -213,7 +227,7 @@ describe('project writer transitions', () => {
     await active(f);
     await transact(f, w => {
       w.prepare(2, f.linked, f.capability, f.scope); w.activate(3, f.linked);
-      w.prepare(4, f.mainRoot, other, f.scope, 'native-host-approval'); w.activate(5, f.mainRoot);
+      w.prepare(4, f.mainRoot, other, f.scope, nativeConsent); w.activate(5, f.mainRoot);
       const repeat = w.prepare(6, f.mainRoot, other, f.scope);
       expect(repeat.revision).toBe(7);
       expect(repeat.worktrees.map(t => [t.version, t.state])).toEqual([['2.0.0', 'pending'], ['1.2.3', 'active']]);
@@ -224,22 +238,28 @@ describe('project writer transitions', () => {
 
   test('requires fresh consent for capability or scope changes and invalidates all matching pins', async () => {
     const f = fixture();
+    const independent = join(f.base, 'independent');
+    mkdirSync(independent);
+    const other = { ...f.capability, digest: 'b'.repeat(64) };
     await active(f);
     await transact(f, w => {
       w.prepare(2, f.linked, f.capability, f.scope); w.activate(3, f.linked);
-      const changed = { ...f.capability, reviewers: [{ ...f.capability.reviewers[0]!, model: 'changed' }] };
-      expect(() => w.prepare(4, f.mainRoot, changed, f.scope)).toThrow(/conflict.*scope|consent/i);
-      const next = w.prepare(4, f.mainRoot, changed, f.scope, 'native-host-approval');
-      expect(next.worktrees.map(t => t.state)).toEqual(['pending', 'pending']);
-      expect(next.scopes[0]!.source).toBe('native-host-approval');
-      expect(next.capabilities[0]!.reviewers[0]!.model).toBe('changed');
-      w.activate(5, f.mainRoot);
+      w.prepare(4, independent, other, f.scope, interactiveConsent);
+      const before = w.activate(5, independent);
+      const executable = join(f.base, 'new-inert-reviewer.exe');
+      const changed = { ...f.capability, reviewers: [{ ...f.capability.reviewers[0]!, executable }] };
+      expect(() => w.prepare(6, f.mainRoot, changed, f.scope)).toThrow('project writer conflict: scope requires fresh consent');
+      const next = w.prepare(6, f.mainRoot, changed, f.scope, nativeConsent);
+      expect(next.worktrees.map(t => t.state)).toEqual(['pending', 'pending', 'active']);
+      expect(next.scopes.find(entry => entry.digest === other.digest)).toEqual(before.scopes.find(entry => entry.digest === other.digest));
+      expect(next.scopes.find(entry => entry.digest === pin.digest)).toMatchObject(nativeConsent);
+      expect(next.capabilities[0]!.reviewers[0]!.executable).toBe(executable);
+      w.activate(7, f.mainRoot);
       const nodeChanged = { ...f.scope, nodeExecutable: join(f.base, 'new-node.exe') };
-      expect(() => w.prepare(6, f.mainRoot, changed, nodeChanged)).toThrow(/consent|scope/i);
-      const changedNode = w.prepare(6, f.mainRoot, changed, nodeChanged, 'interactive-user');
-      expect(changedNode.scopes[0]!.nodeExecutable).toBe(nodeChanged.nodeExecutable);
-      expect(changedNode.scopes[0]!.source).toBe('interactive-user');
-      expect(changedNode.worktrees.map(t => t.state)).toEqual(['pending', 'pending']);
+      expect(() => w.prepare(8, f.mainRoot, changed, nodeChanged)).toThrow('project writer conflict: scope requires fresh consent');
+      const changedNode = w.prepare(8, f.mainRoot, changed, nodeChanged, interactiveConsent);
+      expect(changedNode.scopes.find(entry => entry.digest === pin.digest)).toMatchObject({ nodeExecutable: nodeChanged.nodeExecutable, ...interactiveConsent });
+      expect(changedNode.worktrees.map(t => t.state)).toEqual(['pending', 'pending', 'active']);
     });
   });
 
@@ -257,7 +277,7 @@ describe('project writer transitions', () => {
       expect(w.read()!.cleanupPending).toEqual([f.mainRoot, f.linked]);
       w.cleaned(5, f.mainRoot);
       expect(() => w.prepare(6, f.mainRoot, f.capability, f.scope)).toThrow(/consent/i);
-      w.prepare(6, f.mainRoot, f.capability, f.scope, 'native-host-approval');
+      w.prepare(6, f.mainRoot, f.capability, f.scope, nativeConsent);
       const reenabled = w.activate(7, f.mainRoot);
       expect(reenabled).toMatchObject({ enabled: true, revokedAt: 5, cleanupPending: [f.linked] });
       expect(reenabled.worktrees.map(t => t.state)).toEqual(['active', 'pending']);
@@ -270,7 +290,7 @@ describe('project writer transitions', () => {
     const f = fixture();
     const other = { ...f.capability, version: '2.0.0', digest: 'b'.repeat(64) };
     await active(f);
-    await transact(f, w => { w.prepare(2, f.linked, other, f.scope, 'interactive-user'); w.activate(3, f.linked); });
+    await transact(f, w => { w.prepare(2, f.linked, other, f.scope, interactiveConsent); w.activate(3, f.linked); });
     const oldGit = f.binding.gitExecutable;
     const newGit = join(f.base, 'owned-inert-git-moved.exe');
     renameSync(oldGit, newGit); // This is the owned inert fixture, never the system Git executable.
@@ -279,14 +299,14 @@ describe('project writer transitions', () => {
     await transact(f, w => {
       expect(w.read()!.gitExecutable).toBe(oldGit);
       const before = readFileSync(f.path);
-      expect(() => w.prepare(4, f.mainRoot, f.capability, f.scope, 'interactive-user')).toThrow(/conflict.*Git/i);
+      expect(() => w.prepare(4, f.mainRoot, f.capability, f.scope, interactiveConsent)).toThrow(/conflict.*Git/i);
       expect(() => w.activate(4, f.mainRoot)).toThrow(/conflict.*Git/i);
       expect(readFileSync(f.path)).toEqual(before);
       const revoked = w.revoke(4);
       expect(revoked.gitExecutable).toBe(oldGit);
       expect(revoked.scopes).toEqual([]);
       expect(() => w.prepare(5, f.mainRoot, f.capability, f.scope)).toThrow(/consent/i);
-      const prepared = w.prepare(5, f.mainRoot, f.capability, f.scope, 'native-host-approval');
+      const prepared = w.prepare(5, f.mainRoot, f.capability, f.scope, nativeConsent);
       expect(prepared.gitExecutable).toBe(newGit);
       expect(prepared.scopes.map(s => [s.version, s.digest])).toEqual([['1.2.3', 'a'.repeat(64)]]);
       const activated = w.activate(6, f.mainRoot);
@@ -331,7 +351,7 @@ describe('transaction pinning and safe publication', () => {
 
   test('checks bytes before identical pending prepare and disabled revoke', async () => {
     const f = fixture();
-    await transact(f, w => w.prepare(null, f.mainRoot, f.capability, f.scope, 'interactive-user'));
+    await transact(f, w => w.prepare(null, f.mainRoot, f.capability, f.scope, interactiveConsent));
     await transact(f, w => {
       const foreign = `${readFileSync(f.path, 'utf8')}\n`;
       writeFileSync(f.path, foreign);
@@ -352,7 +372,7 @@ describe('transaction pinning and safe publication', () => {
     await transact(f, w => {
       mkdirSync(dirname(f.path), { recursive: true });
       writeFileSync(f.path, 'foreign bytes');
-      expect(() => w.prepare(null, f.mainRoot, f.capability, f.scope, 'interactive-user')).toThrow(/conflict.*bytes/i);
+      expect(() => w.prepare(null, f.mainRoot, f.capability, f.scope, interactiveConsent)).toThrow(/conflict.*bytes/i);
       expect(readFileSync(f.path, 'utf8')).toBe('foreign bytes');
     });
   });
@@ -510,11 +530,11 @@ describe('transaction pinning and safe publication', () => {
     let saved!: ProjectWriter;
     await transact(f, w => {
       saved = w;
-      expect(() => w.prepare(Number.NaN, f.mainRoot, f.capability, f.scope, 'interactive-user')).toThrow(/revision/i);
+      expect(() => w.prepare(Number.NaN, f.mainRoot, f.capability, f.scope, interactiveConsent)).toThrow(/revision/i);
       expect(w.read()).toBeNull();
     });
     expect(() => saved.read()).toThrow(/lease|closed/i);
-    expect(() => saved.prepare(null, f.mainRoot, f.capability, f.scope, 'interactive-user')).toThrow(/lease|closed/i);
+    expect(() => saved.prepare(null, f.mainRoot, f.capability, f.scope, interactiveConsent)).toThrow(/lease|closed/i);
   });
 
   test('uses one project lock across Git paths and package versions', async () => {
@@ -530,6 +550,64 @@ describe('transaction pinning and safe publication', () => {
 });
 
 describe('real admission across publication and revoke', () => {
+  test('makes zero reviewer calls before consent, while pending, and after revoke', async () => {
+    const f = fixture();
+    const gitExecutable = realpathSync.native(resolve(execFileSync('git', ['--exec-path'], {
+      encoding: 'utf8', windowsHide: true, env: gitEnvironment(),
+    }).trim(), process.platform === 'win32' ? 'git.exe' : 'git'));
+    execFileSync(gitExecutable, ['init', '-q', '-b', 'main'], { cwd: f.mainRoot, windowsHide: true, env: gitEnvironment() });
+    f.binding = { ...f.binding, gitExecutable };
+    const neutralCwd = join(f.base, 'neutral');
+    mkdirSync(neutralCwd);
+    const prepareReview = vi.fn(async (): Promise<PreparedReview> => ({
+      mode: 'diff', author: 'codex', commits: { head: 'b'.repeat(40) }, coverage: [], text: 'fixture',
+      inputSha256: 'c'.repeat(64),
+    }));
+    const runClaudeReview = vi.fn(async (): Promise<ClaudeReviewResult> => {
+      throw new Error('inert fixture: reviewer must not start');
+    });
+    const start = (input: PassThrough, output: PassThrough) =>
+      serveMcp({ registrationPath: f.path, cwd: f.mainRoot, identity: pin, neutralCwd, input, output }, { prepareReview, runClaudeReview });
+
+    await transact(f, w => {
+      expect(() => w.prepare(null, f.mainRoot, f.capability, f.scope)).toThrow('fresh consent required for new registration');
+    });
+    await expect(start(new PassThrough(), new PassThrough())).rejects.toThrow(/ENOENT/);
+    expect(runClaudeReview).toHaveBeenCalledTimes(0);
+
+    await active(f);
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const responses = output[Symbol.asyncIterator]();
+    const done = start(input, output);
+    const send = (value: unknown) => input.write(JSON.stringify(value) + '\n');
+    const review = (id: number) => send({
+      jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'cross_review', arguments: { author: 'codex', kind: 'code', base: 'main', head: 'HEAD' } },
+    });
+    try {
+      send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05' } });
+      send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+      expect(JSON.parse(String((await responses.next()).value))).toMatchObject({ id: 1, result: {} });
+      await transact(f, w => w.prepare(2, f.mainRoot, f.capability, f.scope));
+      review(2);
+      expect(JSON.parse(String((await responses.next()).value))).toMatchObject({
+        id: 2, result: { isError: true, structuredContent: { status: 'needs-action', reason: 'cwd is not an active registered worktree' } },
+      });
+      expect(runClaudeReview).toHaveBeenCalledTimes(0);
+      await transact(f, w => w.revoke(3));
+      review(3);
+      expect(JSON.parse(String((await responses.next()).value))).toMatchObject({
+        id: 3, result: { isError: true, structuredContent: { status: 'needs-action', reason: 'registration is disabled' } },
+      });
+      expect(prepareReview).toHaveBeenCalledTimes(0);
+      expect(runClaudeReview).toHaveBeenCalledTimes(0);
+    } finally {
+      input.end();
+      output.end();
+      await done;
+    }
+  });
+
   test('leaves crash pending denied, admits active under writer lock, then denies accessible checkout after offline revoke', async () => {
     const f = fixture();
     // Resolve and run the actual installed Git only in this fixture; it is never moved.
@@ -540,16 +618,21 @@ describe('real admission across publication and revoke', () => {
     const realLinked = join(f.base, 'git-linked');
     run(['worktree', 'add', '-q', '-b', 'linked-fixture', realLinked]);
     f.binding = { ...f.binding, gitExecutable };
-    await transact(f, w => w.prepare(null, realLinked, f.capability, f.scope, 'interactive-user'));
+    await active(f);
+    await transact(f, w => {
+      const previous = w.read()!;
+      const pending = w.prepare(2, realLinked, f.capability, f.scope);
+      expect(pending.revision).toBe(3);
+      expect(pending.scopes).toEqual(previous.scopes);
+    });
     mkdirSync(join(realLinked, '.codex')); writeFileSync(join(realLinked, '.codex', 'config.toml'), '# inert fixture config only\n');
     await expect(readAdmission(f.path, realLinked, pin)).rejects.toThrow(/active/i);
     await transact(f, async w => {
-      w.activate(1, realLinked);
+      w.activate(3, realLinked);
       expect((await readAdmission(f.path, realLinked, pin)).root).toBe(realLinked);
-      w.prepare(2, f.mainRoot, f.capability, f.scope); w.activate(2, f.mainRoot);
-      expect((await readAdmission(f.path, f.mainRoot, pin)).registration.revision).toBe(3);
+      expect((await readAdmission(f.path, f.mainRoot, pin)).registration.revision).toBe(4);
       renameSync(realLinked, join(f.base, 'owned-offline-real-linked'));
-      const revoked = w.revoke(3);
+      const revoked = w.revoke(4);
       expect(revoked.cleanupPending).toEqual([f.mainRoot, realLinked]);
       await expect(readAdmission(f.path, f.mainRoot, pin)).rejects.toThrow(/disabled/i);
     });
@@ -597,7 +680,7 @@ describe('real admission across publication and revoke', () => {
       initialize(input);
       expect(JSON.parse(String((await responses.next()).value))).toMatchObject({ id: 1, result: {} });
       await transact(f, w => {
-        const next = w.prepare(2, f.mainRoot, f.capability, { ...f.scope, nodeExecutable: newNode }, 'interactive-user');
+        const next = w.prepare(2, f.mainRoot, f.capability, { ...f.scope, nodeExecutable: newNode }, interactiveConsent);
         w.activate(next.revision, f.mainRoot);
       });
       call(input);

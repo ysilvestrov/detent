@@ -1,15 +1,14 @@
 import { join } from 'node:path';
-import { parseRegistrationFields, protectedAbsolutePath, type Capability, type ProjectRegistration, type RuntimeIdentity } from '../mcp/registration.js';
+import { parseRegistrationFields, protectedAbsolutePath, type ProjectRegistration, type ProtectedCapability, type RuntimeIdentity } from '../mcp/registration.js';
 import { sha256 } from './contract.js';
 
-export type CodexHost = 'codex-cli' | 'codex-desktop';
 type GitCommonIdentity = { dev: string; ino: string };
 export type ProjectBinding = Pick<ProjectRegistration, 'mainRoot' | 'gitCommonDir' | 'gitExecutable'> & { gitCommonIdentity: GitCommonIdentity };
-export type Scope = { hosts: CodexHost[]; nodeExecutable: string };
-export type ConsentSource = 'interactive-user' | 'native-host-approval';
-export type ScopeRecord = RuntimeIdentity & Scope & { scopeHash: string; source: ConsentSource };
-export type ProtectedRecord = Omit<ProjectRegistration, 'schemaVersion'> & ProjectBinding & {
-  schemaVersion: 2; scopes: ScopeRecord[]; cleanupPending: string[]; revokedAt: number | null;
+export type Scope = { consumerScope: 'codex-local-project'; setupPolicy: 'standard-contract-v1'; nodeExecutable: string };
+export type ConsentReceipt = { source: 'interactive-user' | 'native-host-approval'; operatorAssumption: ':workspace' };
+export type ScopeRecord = RuntimeIdentity & Scope & ConsentReceipt & { scopeHash: string };
+export type ProtectedRecord = Omit<ProjectRegistration, 'schemaVersion' | 'capabilities'> & ProjectBinding & {
+  schemaVersion: 2; capabilities: ProtectedCapability[]; scopes: ScopeRecord[]; cleanupPending: string[]; revokedAt: number | null;
 };
 
 const object = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -41,13 +40,20 @@ export function projectIdFor(binding: ProjectBinding): string {
 }
 
 function parseScope(value: Record<string, unknown>): Scope {
-  if (!Array.isArray(value.hosts) || value.hosts.length === 0
-    || value.hosts.some(host => host !== 'codex-cli' && host !== 'codex-desktop')
-    || new Set(value.hosts).size !== value.hosts.length) throw new Error('invalid protected scope hosts');
-  return { hosts: [...value.hosts] as CodexHost[], nodeExecutable: protectedAbsolutePath(value.nodeExecutable, 'Node executable') };
+  if (value.consumerScope !== 'codex-local-project') throw new Error('unsupported protected consumer scope');
+  if (value.setupPolicy !== 'standard-contract-v1') throw new Error('unsupported protected setup policy');
+  return { consumerScope: value.consumerScope, setupPolicy: value.setupPolicy, nodeExecutable: protectedAbsolutePath(value.nodeExecutable, 'Node executable') };
 }
 
-export function scopeHashFor(binding: ProjectBinding, capability: Capability, scope: Scope): string {
+export function parseConsentReceipt(value: unknown): ConsentReceipt {
+  if (!object(value) || (value.source !== 'interactive-user' && value.source !== 'native-host-approval')) {
+    throw new Error('invalid protected consent source');
+  }
+  if (value.operatorAssumption !== ':workspace') throw new Error('invalid protected consent operator assumption');
+  return { source: value.source, operatorAssumption: value.operatorAssumption };
+}
+
+export function scopeHashFor(binding: ProjectBinding, capability: ProtectedCapability, scope: Scope): string {
   const projectId = projectIdFor(binding);
   const { dev, ino } = parseGitCommonIdentity(binding.gitCommonIdentity);
   const checkedScope = parseScope(scope);
@@ -58,12 +64,13 @@ export function scopeHashFor(binding: ProjectBinding, capability: Capability, sc
     worktrees: [{ root: binding.mainRoot, configPath: join(binding.mainRoot, '.codex', 'config.toml'), version: capability.version, digest: capability.digest, state: 'pending' }],
   }, true).capabilities[0]!;
   const reviewers = [...checkedCapability.reviewers].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
-    .map(({ id, executable, model }) => [id, executable, model ?? null]);
-  // Consent covers cross_review/approve, verified worktrees, committed inputs
-  // and the authorized reviewer CLI. New rights need a new tag.
+    .map(({ provider, id, executable, model }) => [provider, id, executable, model]);
+  // The ordered UTF-8 JSON array binds project identity, package pin, and exact
+  // rights. Approval attribution and readiness evidence are outside this hash.
   return sha256(JSON.stringify([
-    'detent-cross-review-scope-v2', projectId, binding.mainRoot, binding.gitCommonDir, [dev, ino], binding.gitExecutable, checkedScope.nodeExecutable,
-    checkedCapability.version, checkedCapability.digest, [...checkedScope.hosts].sort(), reviewers,
+    'detent-cross-review-scope-v3', checkedScope.consumerScope, checkedScope.setupPolicy,
+    projectId, binding.mainRoot, binding.gitCommonDir, [dev, ino], binding.gitExecutable, checkedScope.nodeExecutable,
+    checkedCapability.version, checkedCapability.digest, 'cross_review', 'approve', 'committed-text-only', reviewers,
   ]));
 }
 
@@ -76,13 +83,13 @@ export function parseProtectedRecord(value: unknown): ProtectedRecord {
   if (!Array.isArray(value.scopes) || !Array.isArray(value.cleanupPending)) throw new Error('invalid protected scope or cleanup entries');
   const scopes = value.scopes.map((entry): ScopeRecord => {
     if (!object(entry)) throw new Error('invalid protected scope');
-    exactKeys(entry, ['version', 'digest', 'hosts', 'nodeExecutable', 'scopeHash', 'source'], 'scope');
+    exactKeys(entry, ['version', 'digest', 'consumerScope', 'setupPolicy', 'nodeExecutable', 'scopeHash', 'source', 'operatorAssumption'], 'scope');
     const capability = registration.capabilities.find(item => item.version === entry.version && item.digest === entry.digest);
     if (!capability) throw new Error('protected scope has no matching capability');
     const scope = parseScope(entry);
-    if (entry.source !== 'interactive-user' && entry.source !== 'native-host-approval') throw new Error('invalid protected scope source');
+    const receipt = parseConsentReceipt(entry);
     if (entry.scopeHash !== scopeHashFor(registration, capability, scope)) throw new Error('invalid protected scope hash');
-    return { version: capability.version, digest: capability.digest, ...scope, scopeHash: entry.scopeHash as string, source: entry.source };
+    return { version: capability.version, digest: capability.digest, ...scope, scopeHash: entry.scopeHash as string, ...receipt };
   });
   const scopeKeys = new Set(scopes.map(runtimeKey));
   if (scopeKeys.size !== scopes.length) throw new Error('duplicate protected scope');

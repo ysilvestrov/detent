@@ -4,7 +4,7 @@ import { lstatSync, mkdirSync, mkdtempSync, realpathSync, renameSync, writeFileS
 import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { createHash } from 'node:crypto';
-import { parseRegistration, readAdmission, type Capability, type ProjectRegistration } from '../mcp/registration.js';
+import { parseRegistration, readAdmission, type Capability, type ProjectRegistration, type ProtectedCapability } from '../mcp/registration.js';
 import { parseProtectedRecord, projectIdFor, scopeHashFor, type ProjectBinding, type ProtectedRecord, type Scope } from './project-record.js';
 
 const identity = { version: '1.2.3', digest: 'a'.repeat(64) };
@@ -15,38 +15,39 @@ const binding: ProjectBinding = {
   mainRoot: paths.mainRoot, gitCommonDir: paths.gitCommonDir, gitExecutable: paths.gitExecutable,
   gitCommonIdentity: { dev: '0', ino: '9007199254740993' },
 };
-const capability: Capability = { ...identity, reviewers: [{ id: 'claude', executable: paths.reviewer, model: 'claude-haiku-5-5' }] };
-const scope: Scope = { hosts: ['codex-desktop', 'codex-cli'], nodeExecutable: paths.nodeExecutable };
+const capability = { ...identity, reviewers: [{ provider: 'anthropic' as const, id: 'claude' as const, executable: paths.reviewer, model: 'claude-haiku-5-5' as const }] };
+const scope: Scope = { consumerScope: 'codex-local-project', setupPolicy: 'standard-contract-v1', nodeExecutable: paths.nodeExecutable };
+const approval = { source: 'interactive-user' as const, operatorAssumption: ':workspace' as const };
 
 function record(): ProtectedRecord {
   return {
     ...binding, schemaVersion: 2, projectId: projectIdFor(binding), revision: 3, enabled: true,
     capabilities: [structuredClone(capability)],
     worktrees: [{ root: paths.mainRoot, configPath: join(paths.mainRoot, '.codex', 'config.toml'), ...identity, state: 'active' }],
-    scopes: [{ ...identity, ...structuredClone(scope), scopeHash: scopeHashFor(binding, capability, scope), source: 'interactive-user' }],
+    scopes: [{ ...identity, ...scope, scopeHash: scopeHashFor(binding, capability, scope), ...approval }],
     cleanupPending: [], revokedAt: null,
   };
 }
 
 describe('protected project scope hashing', () => {
-  // Literal UTF-8 preimages were checked independently with node:crypto, without production helpers.
+  // Literal UTF-8 preimages were hashed independently with .NET SHA-256.
   test.skipIf(process.platform === 'win32')('pins the POSIX scope definition to an independent literal vector', () => {
     const projectPreimage = '["/repo","/repo/.git"]';
-    const scopePreimage = '["detent-cross-review-scope-v2","f0abc302e0dbe8f81d66f41e35764729bf99a7f5b0a01e8eda57c16853e591ec","/repo","/repo/.git",["0","9007199254740993"],"/usr/bin/git","/usr/bin/node","1.2.3","aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",["codex-cli","codex-desktop"],[["claude","/opt/bin/claude","claude-haiku-5-5"]]]';
+    const scopePreimage = '["detent-cross-review-scope-v3","codex-local-project","standard-contract-v1","f0abc302e0dbe8f81d66f41e35764729bf99a7f5b0a01e8eda57c16853e591ec","/repo","/repo/.git",["0","9007199254740993"],"/usr/bin/git","/usr/bin/node","1.2.3","aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","cross_review","approve","committed-text-only",[["anthropic","claude","/opt/bin/claude","claude-haiku-5-5"]]]';
     expect(createHash('sha256').update(projectPreimage).digest('hex')).toBe('f0abc302e0dbe8f81d66f41e35764729bf99a7f5b0a01e8eda57c16853e591ec');
-    expect(createHash('sha256').update(scopePreimage).digest('hex')).toBe('702db16754b476d13b21c81e58f5c5e6fe9593009160fa4d76a8d2dbc1b3a968');
+    expect(createHash('sha256').update(scopePreimage).digest('hex')).toBe('f5bbcedfc2a60f18c4b5f00d8f287a868c850dd04406b1ffac9e44423f0adc63');
     expect(projectIdFor(binding)).toBe('f0abc302e0dbe8f81d66f41e35764729bf99a7f5b0a01e8eda57c16853e591ec');
-    expect(scopeHashFor(binding, capability, scope)).toBe('702db16754b476d13b21c81e58f5c5e6fe9593009160fa4d76a8d2dbc1b3a968');
+    expect(scopeHashFor(binding, capability, scope)).toBe('f5bbcedfc2a60f18c4b5f00d8f287a868c850dd04406b1ffac9e44423f0adc63');
   });
 
   test.skipIf(process.platform !== 'win32')('pins single-separator Windows paths and case coding to an independent literal vector', () => {
     const projectPreimage = String.raw`["c:\\repo","c:\\repo\\.git"]`;
-    const scopePreimage = String.raw`["detent-cross-review-scope-v2","ef20d1b88846e1225e045639d24fe15eca9424304be8a8947e36517e626eb1a1","C:\\repo","C:\\repo\\.git",["0","9007199254740993"],"C:\\Program Files\\Git\\cmd\\git.exe","C:\\Program Files\\nodejs\\node.exe","1.2.3","aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",["codex-cli","codex-desktop"],[["claude","C:\\Tools\\claude.exe","claude-haiku-5-5"]]]`;
+    const scopePreimage = String.raw`["detent-cross-review-scope-v3","codex-local-project","standard-contract-v1","ef20d1b88846e1225e045639d24fe15eca9424304be8a8947e36517e626eb1a1","C:\\repo","C:\\repo\\.git",["0","9007199254740993"],"C:\\Program Files\\Git\\cmd\\git.exe","C:\\Program Files\\nodejs\\node.exe","1.2.3","aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","cross_review","approve","committed-text-only",[["anthropic","claude","C:\\Tools\\claude.exe","claude-haiku-5-5"]]]`;
     expect(JSON.parse(projectPreimage)).toEqual([String.raw`c:\repo`, String.raw`c:\repo\.git`]);
     expect(createHash('sha256').update(projectPreimage).digest('hex')).toBe('ef20d1b88846e1225e045639d24fe15eca9424304be8a8947e36517e626eb1a1');
-    expect(createHash('sha256').update(scopePreimage).digest('hex')).toBe('e6840075cfc7f8a086b0d41d6a7c8be72c62f930067ecd8500490893a89ad689');
+    expect(createHash('sha256').update(scopePreimage).digest('hex')).toBe('4bdcd736ab2bce99515264b6eae065017190843de066da2c0c6cb66306aa1a3c');
     expect(projectIdFor(binding)).toBe('ef20d1b88846e1225e045639d24fe15eca9424304be8a8947e36517e626eb1a1');
-    expect(scopeHashFor(binding, capability, scope)).toBe('e6840075cfc7f8a086b0d41d6a7c8be72c62f930067ecd8500490893a89ad689');
+    expect(scopeHashFor(binding, capability, scope)).toBe('4bdcd736ab2bce99515264b6eae065017190843de066da2c0c6cb66306aa1a3c');
     const distinct = { ...binding, mainRoot: binding.mainRoot.toUpperCase(), gitCommonDir: binding.gitCommonDir.toUpperCase() };
     expect(projectIdFor(distinct)).toBe(projectIdFor(binding));
     expect(scopeHashFor(distinct, capability, scope)).not.toBe(scopeHashFor(binding, capability, scope));
@@ -55,35 +56,53 @@ describe('protected project scope hashing', () => {
   test.skipIf(process.platform === 'win32')('accepts a parsed protected record as a typed POSIX binding', () => {
     const parsed: ProtectedRecord = parseProtectedRecord(record());
     const protectedBinding: ProjectBinding = parsed;
-    expect(scopeHashFor(protectedBinding, capability, scope)).toBe('702db16754b476d13b21c81e58f5c5e6fe9593009160fa4d76a8d2dbc1b3a968');
+    expect(scopeHashFor(protectedBinding, capability, scope)).toBe('f5bbcedfc2a60f18c4b5f00d8f287a868c850dd04406b1ffac9e44423f0adc63');
   });
 
   test.skipIf(process.platform !== 'win32')('accepts a parsed protected record as a typed Windows binding', () => {
     const parsed: ProtectedRecord = parseProtectedRecord(record());
     const protectedBinding: ProjectBinding = parsed;
-    expect(scopeHashFor(protectedBinding, capability, scope)).toBe('e6840075cfc7f8a086b0d41d6a7c8be72c62f930067ecd8500490893a89ad689');
+    expect(scopeHashFor(protectedBinding, capability, scope)).toBe('4bdcd736ab2bce99515264b6eae065017190843de066da2c0c6cb66306aa1a3c');
   });
 
-  test('excludes Git executable from project identity and sorts hosts without mutating input', () => {
+  test('excludes Git executable from project identity', () => {
     expect(projectIdFor({ ...binding, gitExecutable: `${binding.gitExecutable}-other` })).toBe(projectIdFor(binding));
-    expect(scopeHashFor(binding, capability, { ...scope, hosts: ['codex-cli', 'codex-desktop'] })).toBe(scopeHashFor(binding, capability, scope));
-    expect(scope.hosts).toEqual(['codex-desktop', 'codex-cli']);
   });
 
-  test.each([
-    ['host', binding, capability, { ...scope, hosts: ['codex-cli'] }],
+  test('ignores readiness target selection when hashing the same authority', () => {
+    const cliDiagnostics = { ...scope, hosts: ['codex-cli'] };
+    const cliAndDesktopDiagnostics = { ...scope, hosts: ['codex-cli', 'codex-desktop'] };
+    expect(scopeHashFor(binding, capability, cliDiagnostics)).toBe(scopeHashFor(binding, capability, cliAndDesktopDiagnostics));
+  });
+
+  test.each<[string, ProjectBinding, ProtectedCapability, Scope]>([
     ['Node', binding, capability, { ...scope, nodeExecutable: `${scope.nodeExecutable}-other` }],
     ['Git', { ...binding, gitExecutable: `${binding.gitExecutable}-other` }, capability, scope],
     ['repository', { ...binding, mainRoot: `${binding.mainRoot}-other` }, capability, scope],
     ['common directory', { ...binding, gitCommonDir: `${binding.gitCommonDir}-other` }, capability, scope],
     ['metadata identity', { ...binding, gitCommonIdentity: { dev: '0', ino: '9007199254740992' } }, capability, scope],
-    ['model', binding, { ...capability, reviewers: [{ ...capability.reviewers[0]!, model: 'another-model' }] }, scope],
-    ['default model', binding, { ...capability, reviewers: [{ id: 'claude', executable: paths.reviewer }] }, scope],
     ['reviewer executable', binding, { ...capability, reviewers: [{ ...capability.reviewers[0]!, executable: `${paths.reviewer}-other` }] }, scope],
     ['version', binding, { ...capability, version: '1.2.4' }, scope],
     ['digest', binding, { ...capability, digest: 'b'.repeat(64) }, scope],
-  ] as const)('binds %s into the scope hash', (_label, changedBinding, changedCapability, changedScope) => {
-    expect(scopeHashFor(changedBinding, changedCapability as Capability, changedScope as Scope)).not.toBe(scopeHashFor(binding, capability, scope));
+  ])('binds %s into the scope hash', (_label, changedBinding, changedCapability, changedScope) => {
+    expect(scopeHashFor(changedBinding, changedCapability, changedScope)).not.toBe(scopeHashFor(binding, capability, scope));
+  });
+
+  test.each([
+    ['unsupported model', { ...capability.reviewers[0], model: 'claude-sonnet-4-6' }, /model/i],
+    ['no model', { ...capability.reviewers[0], model: undefined }, /model/i],
+    ['model alias', { ...capability.reviewers[0], model: 'haiku' }, /model/i],
+    ['another provider', { ...capability.reviewers[0], provider: 'openai' }, /provider/i],
+    ['another reviewer ID', { ...capability.reviewers[0], id: 'codex' }, /reviewer/i],
+  ] as const)('does not authorize %s', (_label, reviewer, error) => {
+    expect(() => scopeHashFor(binding, { ...capability, reviewers: [reviewer] } as unknown as ProtectedCapability, scope)).toThrow(error);
+  });
+
+  test.each([
+    ['unknown consumer scope', { ...scope, consumerScope: 'codex-cli' }, /consumer scope/i],
+    ['strict setup policy', { ...scope, setupPolicy: 'strict-v1' }, /setup policy/i],
+  ] as const)('does not hash %s as supported consent', (_label, change, error) => {
+    expect(() => scopeHashFor(binding, capability, change as unknown as Scope)).toThrow(error);
   });
 
   test.each(['relative', `${paths.mainRoot}${sep}..${sep}repo`, `${paths.mainRoot}${sep}${sep}child`, paths.mainRoot + sep])('rejects noncanonical binding spelling %s', (mainRoot) => {
@@ -144,9 +163,10 @@ describe('protected project records', () => {
     ['mismatched worktree pin', value => ({ ...value, worktrees: [{ ...value.worktrees[0], digest: 'b'.repeat(64) }] })],
     ['duplicate scope', value => ({ ...value, scopes: [...value.scopes, value.scopes[0]] })],
     ['unknown scope field', value => ({ ...value, scopes: [{ ...value.scopes[0], approved: true }] })],
-    ['unknown host', value => ({ ...value, scopes: [{ ...value.scopes[0], hosts: ['other'] }] })],
-    ['duplicate host', value => ({ ...value, scopes: [{ ...value.scopes[0], hosts: ['codex-cli', 'codex-cli'] }] })],
-    ['empty hosts', value => ({ ...value, scopes: [{ ...value.scopes[0], hosts: [] }] })],
+    ['readiness targets in scope', value => ({ ...value, scopes: [{ ...value.scopes[0], hosts: ['codex-cli'] }] })],
+    ['readiness evidence in scope', value => ({ ...value, scopes: [{ ...value.scopes[0], nativeProtectionVerified: true }] })],
+    ['wrong operator assumption', value => ({ ...value, scopes: [{ ...value.scopes[0], operatorAssumption: 'unrestricted' }] })],
+    ['missing operator assumption', value => ({ ...value, scopes: [{ ...value.scopes[0], operatorAssumption: undefined }] })],
     ['unknown source', value => ({ ...value, scopes: [{ ...value.scopes[0], source: 'environment-flag' }] })],
     ['hash mismatch', value => ({ ...value, scopes: [{ ...value.scopes[0], scopeHash: 'b'.repeat(64) }] })],
     ['malformed hash', value => ({ ...value, scopes: [{ ...value.scopes[0], scopeHash: 'ABC' }] })],
@@ -198,14 +218,14 @@ function gitFixture() {
     mainRoot: realpathSync.native(main), gitCommonDir, gitExecutable,
     gitCommonIdentity: { dev: String(dev), ino: String(ino) },
   };
-  const fixtureCapability: Capability = { ...identity, reviewers: [{ id: 'claude', executable: realpathSync.native(reviewer) }] };
-  const fixtureScope: Scope = { hosts: ['codex-cli'], nodeExecutable: realpathSync.native(process.execPath) };
+  const fixtureCapability = { ...capability, reviewers: [{ ...capability.reviewers[0]!, executable: realpathSync.native(reviewer) }] };
+  const fixtureScope: Scope = { ...scope, nodeExecutable: realpathSync.native(process.execPath) };
   const registration: ProtectedRecord = {
     ...fixtureBinding,
     schemaVersion: 2, projectId: projectIdFor(fixtureBinding), revision: 1, enabled: true,
     capabilities: [fixtureCapability],
     worktrees: [{ root: fixtureBinding.mainRoot, configPath: join(fixtureBinding.mainRoot, '.codex', 'config.toml'), ...identity, state: 'active' }],
-    scopes: [{ ...identity, ...fixtureScope, scopeHash: scopeHashFor(fixtureBinding, fixtureCapability, fixtureScope), source: 'interactive-user' }],
+    scopes: [{ ...identity, ...fixtureScope, scopeHash: scopeHashFor(fixtureBinding, fixtureCapability, fixtureScope), ...approval }],
     cleanupPending: [], revokedAt: null,
   };
   const registrationPath = join(base, 'registration.json');
@@ -263,7 +283,8 @@ describe('protected snapshot admission', () => {
   test('reads the same real Git fixture through the unchanged manual v1 format', async () => {
     const f = gitFixture();
     const { gitCommonIdentity: _metadata, scopes: _scopes, cleanupPending: _cleanup, revokedAt: _cutoff, ...fields } = f.registration;
-    const projected: ProjectRegistration = { ...fields, schemaVersion: 1, projectId: 'manual-v1' };
+    const manualCapability: Capability = { ...identity, reviewers: [{ id: 'claude', executable: f.fixtureCapability.reviewers[0]!.executable }] };
+    const projected: ProjectRegistration = { ...fields, schemaVersion: 1, projectId: 'manual-v1', capabilities: [manualCapability] };
     writeFileSync(f.registrationPath, JSON.stringify(projected));
     expect((await readAdmission(f.registrationPath, f.main, identity)).registration).toEqual(projected);
   });

@@ -1,14 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { Capability, RuntimeIdentity } from '../mcp/registration.js';
+import type { ProtectedCapability, RuntimeIdentity } from '../mcp/registration.js';
 import { sha256 } from './contract.js';
-import { parseProtectedRecord, projectIdFor, scopeHashFor, type ConsentSource, type ProjectBinding, type ProtectedRecord, type Scope } from './project-record.js';
+import { parseConsentReceipt, parseProtectedRecord, projectIdFor, scopeHashFor, type ConsentReceipt, type ProjectBinding, type ProtectedRecord, type Scope } from './project-record.js';
 import { protectedPath, withProtectedLock, type Locked, type WriterLease } from './protected-lock.js';
 
 export interface ProjectWriter {
   read(): ProtectedRecord | null;
-  prepare(expected: number | null, root: string, capability: Capability, scope: Scope, freshConsent?: ConsentSource): ProtectedRecord;
+  prepare(expected: number | null, root: string, capability: ProtectedCapability, scope: Scope, freshConsent?: ConsentReceipt): ProtectedRecord;
   activate(expected: number, root: string): ProtectedRecord;
   revoke(expected: number): ProtectedRecord;
   cleaned(expected: number, root: string): ProtectedRecord;
@@ -59,7 +59,8 @@ function nextRevision(record: ProtectedRecord | null): number {
 
 // This is an internal state writer. The future trusted installer must verify Git
 // membership, native effective config, protected paths and actual user approval.
-// ConsentSource is attribution supplied AFTER that approval, never its proof.
+// The receipt records the caller's approval source and the operator's assumption
+// after exact approval. It establishes neither approval nor actual profile protection.
 function writerFor(dataRoot: string, binding: ProjectBinding, lease: WriterLease): ProjectWriter {
   const projectId = projectIdFor(binding);
   const parent = `projects/${projectId}`;
@@ -133,13 +134,11 @@ function writerFor(dataRoot: string, binding: ProjectBinding, lease: WriterLease
     read() { unchanged(); return copy(snapshot); },
     prepare(expected, root, capability, scope, freshConsent) {
       expectedRevision(expected);
-      if (freshConsent !== undefined && freshConsent !== 'interactive-user' && freshConsent !== 'native-host-approval') {
-        throw new Error('invalid protected consent source');
-      }
+      const receipt = freshConsent === undefined ? undefined : parseConsentReceipt(freshConsent);
       const scopeHash = scopeHashFor(binding, capability, scope);
       let next: ProtectedRecord;
       if (snapshot === null) {
-        if (freshConsent === undefined) throw new Error('fresh consent required for new registration');
+        if (receipt === undefined) throw new Error('fresh consent required for new registration');
         next = {
           mainRoot: binding.mainRoot, gitCommonDir: binding.gitCommonDir, gitCommonIdentity: binding.gitCommonIdentity,
           gitExecutable: binding.gitExecutable, schemaVersion: 2, projectId, revision: 1, enabled: true,
@@ -153,22 +152,22 @@ function writerFor(dataRoot: string, binding: ProjectBinding, lease: WriterLease
           if (next.revokedAt === null || next.scopes.length !== 0 || next.worktrees.some(tree => tree.state !== 'pending')) {
             conflict(`${changed} change requires explicit revoke`);
           }
-          if (freshConsent === undefined) throw new Error(`fresh consent required after ${changed} change`);
+          if (receipt === undefined) throw new Error(`fresh consent required after ${changed} change`);
           next.gitExecutable = binding.gitExecutable;
           next.gitCommonIdentity = binding.gitCommonIdentity;
         }
       }
       const previousScope = next.scopes.find(item => samePin(item, capability));
       const reusable = next.enabled && previousScope?.scopeHash === scopeHash;
-      if (!reusable && freshConsent === undefined) throw new Error('project writer conflict: scope requires fresh consent');
       const capabilityIndex = next.capabilities.findIndex(item => samePin(item, capability));
       if (capabilityIndex < 0) next.capabilities.push(copy(capability));
       else next.capabilities[capabilityIndex] = copy(capability);
       if (!reusable) {
+        if (receipt === undefined) throw new Error('project writer conflict: scope requires fresh consent');
         next.scopes = next.scopes.filter(item => !samePin(item, capability));
         next.scopes.push({
-          version: capability.version, digest: capability.digest, hosts: [...scope.hosts],
-          nodeExecutable: scope.nodeExecutable, scopeHash, source: freshConsent!,
+          version: capability.version, digest: capability.digest, consumerScope: scope.consumerScope, setupPolicy: scope.setupPolicy,
+          nodeExecutable: scope.nodeExecutable, scopeHash, ...receipt,
         });
         for (const tree of next.worktrees) if (samePin(tree, capability)) tree.state = 'pending';
       }
