@@ -55,7 +55,7 @@ try {
     if (boundary === 'recover') {
       const saved = writer.read();
       if (!saved?.checkoutIntent) throw new Error('fixture did not reopen a pending intent');
-      const checkpointed = applyCheckoutJournal(writer, saved.revision, root, edits);
+      const checkpointed = applyCheckoutJournal(writer, saved.revision, root, edits, () => true);
       const active = await verifyAndActivateCheckoutJournal(writer, checkpointed.revision, root, edits, async () => true);
       return { reopened: saved.revision, active: active.revision, transactionId: active.checkoutReceipts[0]!.transactionId };
     }
@@ -67,7 +67,7 @@ try {
       await new Promise(resolve => setTimeout(resolve, 12_000));
       throw new Error('fixture holder timed out');
     }
-    const written = applyCheckoutJournal(writer, pending.revision, root, edits);
+    const written = applyCheckoutJournal(writer, pending.revision, root, edits, () => true);
     return verifyAndActivateCheckoutJournal(writer, written.revision, root, edits, async () => {
       if (boundary === 'activation') terminate();
       throw new Error('fixture did not stop at the requested boundary');

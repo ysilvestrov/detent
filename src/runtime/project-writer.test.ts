@@ -102,7 +102,7 @@ function checkout(root: string): { input: CheckoutIntentInput; edits: CheckoutEd
   };
 }
 function complete(w: ProjectWriter, expected: number, root: string, edits: readonly CheckoutEdit[]) {
-  const applied = applyCheckoutJournal(w, expected, root, edits);
+  const applied = applyCheckoutJournal(w, expected, root, edits, () => true);
   return verifyAndActivateCheckoutJournal(w, applied.revision, root, edits, async () => true);
 }
 function install(w: ProjectWriter, expected: number | null, root: string, capability: ProtectedCapability, scope: Scope, consent?: ConsentReceipt) {
@@ -682,6 +682,31 @@ describe('transaction pinning and safe publication', () => {
 });
 
 describe('real admission across publication and revoke', () => {
+  test.each(['no-cutoff', 'active-cleanup'] as const)('rejects inconsistent %s cleanup before preparing input or calling reviewer', async kind => {
+    const f = fixture();
+    const gitExecutable = realpathSync.native(resolve(execFileSync('git', ['--exec-path'], { encoding: 'utf8', windowsHide: true, env: gitEnvironment() }).trim(), process.platform === 'win32' ? 'git.exe' : 'git'));
+    execFileSync(gitExecutable, ['init', '-q', '-b', 'main'], { cwd: f.mainRoot, windowsHide: true, env: gitEnvironment() });
+    f.binding = { ...f.binding, gitExecutable };
+    await active(f);
+    const record = JSON.parse(readFileSync(f.path, 'utf8')) as ProtectedRecord;
+    record.cleanupPending = [f.mainRoot];
+    if (kind === 'no-cutoff') record.worktrees[0]!.state = 'pending';
+    else {
+      record.revokedAt = 1;
+      record.checkoutReceipts[0]!.revokedAt = 1;
+    }
+    const bytes = JSON.stringify(record);
+    writeFileSync(f.path, bytes);
+    const prepareReview = vi.fn(async (): Promise<PreparedReview> => { throw new Error('must not prepare'); });
+    const runClaudeReview = vi.fn(async (): Promise<ClaudeReviewResult> => { throw new Error('must not review'); });
+    await expect(serveMcp({ registrationPath: f.path, cwd: f.mainRoot, identity: pin, neutralCwd: f.base,
+      input: new PassThrough(), output: new PassThrough() }, { prepareReview, runClaudeReview })).rejects.toThrow(/cleanup.*cutoff.*pending/i);
+    await expect(transact(f, w => w.read())).rejects.toThrow(/cleanup.*cutoff.*pending/i);
+    expect(readFileSync(f.path, 'utf8')).toBe(bytes);
+    expect(prepareReview).not.toHaveBeenCalled();
+    expect(runClaudeReview).not.toHaveBeenCalled();
+  });
+
   test('makes zero reviewer calls before consent, while pending, and after revoke', async () => {
     const f = fixture();
     const gitExecutable = realpathSync.native(resolve(execFileSync('git', ['--exec-path'], {

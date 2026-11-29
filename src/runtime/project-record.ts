@@ -261,6 +261,10 @@ function checkoutState(value: Record<string, unknown>, record: Pick<ProtectedRec
   if (raw.completed !== completed || completed > steps.length) throw new Error('invalid protected checkout checkpoint');
   const unsigned = { root, pin, scopeHash: scope.scopeHash, startedRevision, revokedAt, previousPin, previousReceiptHash,
     steps, ownedBlockHashes: blocks(raw.ownedBlockHashes), approval: checkoutApproval(raw.approval) };
+  const archived = cleanup.get(root);
+  if (archived && (JSON.stringify(pin) !== JSON.stringify(archived.pin) || unsigned.ownedBlockHashes.codexConfig !== archived.ownedBlockHash)) {
+    throw new Error('archived checkout requires its exact pin and block baseline to be verified before transition');
+  }
   if (unsigned.approval === null && checkoutWasRevoked({ revokedAt, cleanupPending, checkoutReceipts, checkoutCleanup }, root)) {
     throw new Error('protected checkout restoration requires fresh consent');
   }
@@ -322,6 +326,10 @@ export function parseProtectedRecord(value: unknown): ProtectedRecord {
   }
   if (value.revokedAt !== null && (!Number.isSafeInteger(value.revokedAt) || (value.revokedAt as number) < 1 || (value.revokedAt as number) > registration.revision)) {
     throw new Error('invalid protected revocation cutoff');
+  }
+  if (cleanupPending.length > 0 && (value.revokedAt === null
+    || cleanupPending.some(root => registration.worktrees.find(tree => tree.root === root)?.state !== 'pending'))) {
+    throw new Error('protected cleanup requires a revocation cutoff and pending worktree');
   }
   const record = { ...registration, schemaVersion: 2 as const, scopes, cleanupPending, revokedAt: value.revokedAt as number | null };
   return { ...record, ...checkoutState(value, record) };

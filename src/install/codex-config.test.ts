@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, test } from 'vitest';
-import { planCodexConfig, planCodexConfigRestoration, planConfigIgnore, type ServerPin } from './codex-config.js';
+import { planCodexConfig, planCodexConfigRestoration, planCodexConfigFromArchive, planConfigIgnore, type ServerPin } from './codex-config.js';
+import type { CheckoutCleanup } from '../runtime/project-record.js';
 
 const windows = process.platform === 'win32';
 const protectedDir = windows ? 'C:/protected' : '/protected';
@@ -21,6 +22,33 @@ const digest = (value: string | Buffer) => createHash('sha256').update(value).di
 const setup = { mode: 'setup' as const, current: null, pin, ownedBlockHash: null, namespace: 'absent' as const, tracked: false, history: null };
 const existing = { ...setup, current: Buffer.from(fragment), ownedBlockHash: digest(fragment), namespace: 'detent' as const,
   history: { verifiedRevision: 3, revokedAt: null } };
+
+describe('archive-origin owned configuration proposals', () => {
+  const archive: CheckoutCleanup = { root: protectedDir + '/repo', cutoff: 3, transactionId: 'a'.repeat(64), previousReceiptHash: null,
+    pin: { version: '1.2.3', digest: 'b'.repeat(64), generation: '00000000-0000-4000-8000-000000000001', nodeExecutable: pin.node },
+    beforeHash: null, afterHash: digest(fragment), ownedBlockHash: digest(fragment) };
+  const paths = { entrypoint: pin.entrypoint, registration: pin.registration };
+  test.each([null, revoked, fragment.replace('"approve"', '"prompt"')])('proposes only the exact archived fragment for %j', observed => {
+    const outside = '# independent outside comment\r\n';
+    const current = Buffer.from(outside + (observed ?? ''));
+    const after = Buffer.from(outside + (observed === null ? '\n' : '') + fragment);
+    expect(planCodexConfigFromArchive({ archive, paths, current, namespace: observed === null ? 'absent' : 'detent', tracked: false })).toEqual({
+      kind: 'change', beforeHash: digest(current), after, ownedBlockHash: digest(fragment),
+    });
+    expect(current).toEqual(Buffer.from(outside + (observed ?? '')));
+  });
+  test.each([
+    [revoked.replace('930', '931'), 'detent'],
+    [revoked.replace('tool_timeout_sec = 930', 'tool_timeout_sec = 930\n# ambiguous inside'), 'detent'],
+    ['[mcp_servers.detent]\ncommand = "foreign"\n', 'absent'],
+    ['', 'detent'],
+  ] as const)('refuses unproven archived ownership in %j', (text, namespace) => {
+    expect(planCodexConfigFromArchive({ archive, paths, current: Buffer.from(text), namespace, tracked: false }).kind).not.toBe('change');
+  });
+  test('refuses derived paths that cannot reproduce the archived block', () => {
+    expect(planCodexConfigFromArchive({ archive, paths: { ...paths, entrypoint: paths.entrypoint + '-other' }, current: null, namespace: 'absent', tracked: false }).kind).toBe('needs-action');
+  });
+});
 
 describe('planCodexConfigRestoration', () => {
   const previous = { pin, ownedBlockHash: digest(fragment) };

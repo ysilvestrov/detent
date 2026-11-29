@@ -1,5 +1,6 @@
 import { posix, win32 } from 'node:path';
 import { sha256 } from '../runtime/contract.js';
+import type { CheckoutCleanup } from '../runtime/project-record.js';
 
 export type ServerPin = { node: string; entrypoint: string; registration: string };
 type ConfigFailure = { kind: 'conflict' | 'needs-action'; reason: string };
@@ -334,20 +335,40 @@ type RestorationInput = Pick<Input, 'current' | 'namespace' | 'tracked'> & {
 
 /** Proposes an exact restoration. The trusted caller needs fresh consent for the returned diff. */
 export function planCodexConfigRestoration(input: RestorationInput): ConfigPlan {
-  const { current, namespace, previous, tracked } = input;
+  const { previous, ...observed } = input;
+  return planOwnedConfigRestoration({ ...observed, ownership: previous });
+}
+
+/** Proposes from protected canceled ownership, never a verified receipt. The
+ * caller independently derives paths from the archive's exact generation and
+ * binding, obtains fresh approval for this diff and verifies after publication. */
+export function planCodexConfigFromArchive(input: Pick<Input, 'current' | 'namespace' | 'tracked'> & {
+  archive: CheckoutCleanup; paths: Pick<ServerPin, 'entrypoint' | 'registration'>;
+}): ConfigPlan {
+  const { archive, paths, current, namespace, tracked } = input;
+  return planOwnedConfigRestoration({ current, namespace, tracked,
+    ownership: { ownedBlockHash: archive.ownedBlockHash, pin: { node: archive.pin.nodeExecutable, ...paths } } });
+}
+
+// Shared byte proof only. Neither entry point turns ownership into approval or
+// marks a canceled fragment verified.
+function planOwnedConfigRestoration(input: Pick<Input, 'current' | 'namespace' | 'tracked'> & {
+  ownership: { ownedBlockHash: string; pin: ServerPin };
+}): ConfigPlan {
+  const { current, namespace, ownership, tracked } = input;
   if (tracked) return failure('project Codex config is tracked', 'conflict');
   if (namespace !== 'absent' && namespace !== 'detent') return failure('project namespace has no verified native proof');
-  if (!/^[a-f0-9]{64}$/u.test(previous.ownedBlockHash) || !Object.values(previous.pin).every(validPath)) {
-    return failure('restoration requires a prior verified receipt and pin');
+  if (!/^[a-f0-9]{64}$/u.test(ownership.ownedBlockHash) || !Object.values(ownership.pin).every(validPath)) {
+    return failure('restoration requires protected block ownership and its exact pin');
   }
   const inspected = inspectConfig(current);
   if ('kind' in inspected) return inspected;
   const { text, parsed, block } = inspected;
-  const matchesReceipt = (fragment: string): boolean => sha256(fragment) === previous.ownedBlockHash;
+  const matchesOwnedBlock = (fragment: string): boolean => sha256(fragment) === ownership.ownedBlockHash;
   if (block === null) {
     if (namespace !== 'absent') return failure('removed block requires an absent native namespace');
-    const lf = fragment(previous.pin);
-    const restored = [lf, lf.replaceAll('\n', '\r\n')].find(matchesReceipt);
+    const lf = fragment(ownership.pin);
+    const restored = [lf, lf.replaceAll('\n', '\r\n')].find(matchesOwnedBlock);
     if (restored === undefined) return failure('previous owned block cannot be reconstructed from its pin');
     return result(current, append(text, restored), restored);
   }
@@ -357,7 +378,7 @@ export function planCodexConfigRestoration(input: RestorationInput): ConfigPlan 
   const serverPath = ['mcp_servers', 'detent'];
   const table = inside.find(statement => statement.kind === 'table' && samePath(statement.path, CROSS_REVIEW_TABLE));
   const grant = inside.find(statement => statement.kind === 'assignment' && samePath(statement.path, [...CROSS_REVIEW_TABLE, 'approval_mode']));
-  const managed = Object.entries(fields(previous.pin));
+  const managed = Object.entries(fields(ownership.pin));
   if (!table || inside[0]?.kind !== 'table' || !samePath(inside[0].path, serverPath) || inside.length !== managed.length + 2 + Number(grant !== undefined)
     || managed.some(([key, value]) => !inside.some(statement => statement.kind === 'assignment'
       && samePath(statement.path, [...serverPath, key]) && statement.value !== undefined && text.slice(statement.value.start, statement.valueEnd) === value))) {
@@ -375,7 +396,7 @@ export function planCodexConfigRestoration(input: RestorationInput): ConfigPlan 
     }
     restored = text.slice(block.start, value.start) + '"approve"' + text.slice(value.end, block.end);
   }
-  if (!matchesReceipt(restored)) return failure('restored block differs from its protected receipt');
+  if (!matchesOwnedBlock(restored)) return failure('restored block differs from its protected ownership proof');
   return result(current, text.slice(0, block.start) + restored + text.slice(block.end), restored);
 }
 
