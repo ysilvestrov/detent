@@ -147,17 +147,48 @@ function inspectAttempt(writer: ProjectWriter, expected: number, root: string, e
 // The project lease serializes cooperating Detent writers. These observations
 // support process recovery on a working filesystem, not conditional replacement
 // against external editors or storage-crash publication ordering.
-export function applyCheckoutJournal(writer: ProjectWriter, expected: number, root: string, edits: readonly CheckoutEdit[]): ProtectedRecord {
+// The mandatory trusted check runs after prerequisite checkpoints and before
+// the native step. It must inspect actual Git index/ignore and fresh native
+// prerequisites; matching planned bytes alone is insufficient.
+export function applyCheckoutJournal(writer: ProjectWriter, expected: number, root: string, edits: readonly CheckoutEdit[], beforeNative: () => boolean): ProtectedRecord;
+export function applyCheckoutJournal(writer: ProjectWriter, expected: number, root: string, edits: readonly CheckoutEdit[], beforeNative: () => Promise<boolean>): Promise<ProtectedRecord>;
+export function applyCheckoutJournal(writer: ProjectWriter, expected: number, root: string, edits: readonly CheckoutEdit[], beforeNative: () => boolean | Promise<boolean>): ProtectedRecord | Promise<ProtectedRecord> {
+  if (typeof beforeNative !== 'function') return conflict('pre-native verification callback is required');
   const attempt = inspectAttempt(writer, expected, root, edits);
   let current = attempt.record;
+  function checked(finish: () => ProtectedRecord): ProtectedRecord | Promise<ProtectedRecord> {
+    const revision = current.revision;
+    const complete = (verified: unknown): ProtectedRecord => {
+      attempt.assertAll(revision);
+      if (verified !== true) throw new Error('checkout pre-native prerequisites were not verified');
+      return finish();
+    };
+    attempt.assertAll(revision);
+    let verified: boolean | Promise<boolean>;
+    try { verified = beforeNative(); }
+    catch (error) { attempt.assertAll(revision); throw error; }
+    if (verified !== null && typeof verified === 'object' && typeof verified.then === 'function') {
+      return Promise.resolve(verified).then(complete, error => { attempt.assertAll(revision); throw error; });
+    }
+    return complete(verified);
+  }
   for (const [index, edit] of attempt.plan.entries()) {
     if (index < attempt.intent.completed) continue;
     const revision = current.revision;
+    if (index === attempt.plan.length - 1) {
+      return checked(() => {
+        attempt.write(edit, revision);
+        current = writer.checkpoint(revision, root, index + 1, () => attempt.assertAll(revision));
+        attempt.assertAll(current.revision);
+        return current;
+      });
+    }
     attempt.write(edit, revision);
     current = writer.checkpoint(revision, root, index + 1, () => attempt.assertAll(revision));
   }
-  attempt.assertAll(current.revision);
-  return current;
+  // Completed recovery still checks current prerequisites and preserves the
+  // sync/async callback's return contract without another native replacement.
+  return checked(() => current);
 }
 
 // The caller must freshly verify the exact native configuration, including

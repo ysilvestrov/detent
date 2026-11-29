@@ -210,6 +210,14 @@ function writerFor(dataRoot: string, binding: ProjectBinding, lease: WriterLease
       if (proposed && next.cleanupPending.includes(root) && next.checkoutCleanup.some(item => item.root === root)) {
         conflict('interrupted checkout cleanup requires verification before a new intent');
       }
+      const archived = next.checkoutCleanup.find(item => item.root === root);
+      // Establish the archived baseline before changing pin or block ownership.
+      // An unavailable old Node/generation leaves this root needing repair;
+      // silently switching it would discard the remaining block proof.
+      if (archived && (!proposed || !samePin(archived.pin, capability) || archived.pin.nodeExecutable !== scope.nodeExecutable
+        || archived.pin.generation !== proposed.generation || archived.ownedBlockHash !== proposed.ownedBlockHashes.codexConfig)) {
+        conflict('archived checkout requires its exact pin and block baseline to be verified before transition');
+      }
       const previousScope = next.scopes.find(item => samePin(item, capability));
       const reusable = next.enabled && previousScope?.scopeHash === scopeHash;
       const capabilityIndex = next.capabilities.findIndex(item => samePin(item, capability));

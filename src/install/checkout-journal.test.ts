@@ -8,9 +8,11 @@ import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeAll, describe, expect, test, vi } from 'vitest';
 import type { CheckoutIntentInput, ProjectBinding, ProtectedRecord, Scope } from '../runtime/project-record.js';
+import { parseProtectedRecord } from '../runtime/project-record.js';
+import { gitEnvironment } from '../mcp/registration.js';
 import { projectRegistrationPath, withProjectWriter, type ProjectWriter } from '../runtime/project-writer.js';
 import { applyCheckoutJournal, verifyAndActivateCheckoutJournal, type CheckoutEdit } from './checkout-journal.js';
-import { planCodexConfig, planCodexConfigRestoration } from './codex-config.js';
+import { planCodexConfig, planCodexConfigRestoration, planCodexConfigFromArchive } from './codex-config.js';
 import type { CheckoutChildRequest } from './fixtures/checkout-journal-child.js';
 
 const faults = vi.hoisted(() => ({
@@ -128,21 +130,198 @@ function run<T>(f: Fixture, action: (writer: ProjectWriter) => T | Promise<T>) {
 
 const file = (path: string) => readFileSync(path, 'utf8');
 
+test('checks the real Git index and effective ignore after prerequisites, before native publication, and on recovery', async () => {
+  const f = fixture();
+  const gitOptions = { cwd: f.root, windowsHide: true, env: gitEnvironment() };
+  execFileSync('git', ['init', '-q'], gitOptions);
+  execFileSync('git', ['add', '-f', '.codex/config.toml'], gitOptions);
+  const ignored = ignoreBefore + '/.codex/config.toml\n';
+  const edits = [{ ...f.edits[0]!, after: Buffer.from(ignored) }, f.edits[1]!];
+  const check = async () => {
+    await Promise.resolve();
+    expect(file(f.ignore)).toBe(ignored);
+    expect(file(f.config)).toBe(tomlBefore);
+    const indexed = spawnSync('git', ['ls-files', '--error-unmatch', '--', '.codex/config.toml'], gitOptions);
+    const effective = spawnSync('git', ['check-ignore', '--no-index', '--quiet', '--', '.codex/config.toml'], gitOptions);
+    return indexed.status === 1 && effective.status === 0;
+  };
+  await expect(run(f, w => {
+    prepare(w, f, null, edits);
+    return applyCheckoutJournal(w, 1, f.root, edits, check);
+  })).rejects.toThrow(/pre-native prerequisites were not verified/i);
+  expect(file(f.config)).toBe(tomlBefore);
+  expect(JSON.parse(file(f.path))).toMatchObject({ revision: 2, checkoutIntent: { completed: 1 }, checkoutReceipts: [] });
+  execFileSync('git', ['rm', '-q', '--cached', '--', '.codex/config.toml'], gitOptions);
+  await expect(run(f, w => applyCheckoutJournal(w, 2, f.root, edits, check))).resolves.toMatchObject({ value: { revision: 3, checkoutIntent: { completed: 2 } } });
+  expect(file(f.ignore)).toBe(ignored);
+  expect(file(f.config)).toBe(tomlAfter);
+});
+
+test('retains physical checkout identity across the asynchronous pre-native check', async () => {
+  const f = fixture();
+  const moved = join(f.root, 'retained-pre-native-codex');
+  await expect(run(f, w => {
+    prepare(w, f);
+    return applyCheckoutJournal(w, 1, f.root, f.edits, async () => {
+      await Promise.resolve();
+      renameSync(dirname(f.config), moved);
+      mkdirSync(dirname(f.config));
+      writeFileSync(f.config, tomlBefore);
+      return true;
+    });
+  })).rejects.toThrow(/checkout ancestor changed/i);
+  expect(file(f.ignore)).toBe(ignoreAfter);
+  expect(file(f.config)).toBe(tomlBefore);
+  expect(file(join(moved, 'config.toml'))).toBe(tomlBefore);
+  expect(JSON.parse(file(f.path))).toMatchObject({ revision: 2, checkoutIntent: { completed: 1 }, checkoutReceipts: [] });
+});
+
+test.each(['false', 'reject', 'file', 'registration', 'lease'] as const)('stops native publication for pre-native async %s', async failure => {
+  const f = fixture();
+  let expectedRegistration: string | undefined;
+  await expect(run(f, w => {
+    prepare(w, f);
+    return applyCheckoutJournal(w, 1, f.root, f.edits, async () => {
+      await Promise.resolve();
+      if (failure === 'reject') throw new Error('effective check failed');
+      if (failure === 'file') writeFileSync(f.ignore, '# foreign prerequisite edit\r\n');
+      if (failure === 'registration') {
+        expectedRegistration = file(f.path) + '\n';
+        writeFileSync(f.path, expectedRegistration);
+      }
+      if (failure === 'lease') writeFileSync(f.owner, JSON.stringify({ pid: process.pid, token: randomUUID(), state: 'held' }));
+      return failure !== 'false';
+    });
+  })).rejects.toThrow(/not verified|effective check failed|bytes or identity|registration bytes|ownership changed/i);
+  expect(file(f.config)).toBe(tomlBefore);
+  expect(file(f.ignore)).toBe(failure === 'file' ? '# foreign prerequisite edit\r\n' : ignoreAfter);
+  expect(JSON.parse(file(f.path))).toMatchObject({ revision: 2, checkoutIntent: { completed: 1 }, checkoutReceipts: [] });
+  if (expectedRegistration) expect(file(f.path)).toBe(expectedRegistration);
+});
+
+test('requires an explicit pre-native check and preserves the async return contract on completed recovery', async () => {
+  const f = fixture();
+  await run(f, async w => {
+    prepare(w, f);
+    // @ts-expect-error The pre-native check is a mandatory internal obligation.
+    expect(() => applyCheckoutJournal(w, 1, f.root, f.edits)).toThrow(/callback is required/i);
+    expect(file(f.ignore)).toBe(ignoreBefore);
+    expect(file(f.config)).toBe(tomlBefore);
+    expect(() => applyCheckoutJournal(w, 1, f.root, f.edits, () => false)).toThrow(/not verified/i);
+    expect(file(f.config)).toBe(tomlBefore);
+    expect(w.read()).toMatchObject({ revision: 2, checkoutIntent: { completed: 1 } });
+    const completed = applyCheckoutJournal(w, 2, f.root, f.edits, () => true);
+    const configIdentity = lstatSync(f.config, { bigint: true }).ino;
+    const reopened = applyCheckoutJournal(w, 3, f.root, f.edits, async () => true);
+    expect(reopened).toBeInstanceOf(Promise);
+    expect(await reopened).toEqual(completed);
+    expect(lstatSync(f.config, { bigint: true }).ino).toBe(configIdentity);
+  });
+});
+
+test.each(['removed', 'approval-removed'] as const)('plans and verifies fresh restoration from cleaned never-verified archive (%s)', async observed => {
+  const f = fixture();
+  const paths = { entrypoint: join(f.dataRoot, 'packages', f.capability.version, f.capability.digest, generation, 'dist', 'cli.js'), registration: f.path };
+  const planned = planCodexConfig({ mode: 'setup', current: Buffer.from(tomlBefore), pin: { node: f.scope.nodeExecutable, ...paths }, ownedBlockHash: null, namespace: 'absent', tracked: false, history: null });
+  if (planned.kind !== 'change' || planned.after === null || planned.ownedBlockHash === null) throw new Error('fixture plan unavailable');
+  const original = planned.after;
+  const edits: CheckoutEdit[] = [{ ...f.edits[1]!, after: original }];
+  const input = request(edits);
+  input.ownedBlockHashes.codexConfig = planned.ownedBlockHash;
+  await run(f, w => {
+    w.prepare(null, f.root, f.capability, f.scope, consent, input);
+    applyCheckoutJournal(w, 1, f.root, edits, () => true);
+    w.revoke(2);
+  });
+  const cleanedBytes = observed === 'removed' ? tomlBefore : original.toString().replace('approval_mode = "approve"\n', '');
+  writeFileSync(f.config, cleanedBytes);
+  await run(f, w => w.cleaned(3, f.root));
+  const outside = '# comment added after cleanup\r\n';
+  writeFileSync(f.config, outside + cleanedBytes);
+  await run(f, async w => {
+    const archived = w.read()!.checkoutCleanup[0]!;
+    expect(w.read()).toMatchObject({ revision: 4, revokedAt: 3, checkoutReceipts: [], checkoutCleanup: [archived], checkoutIntent: null });
+    const proposal = planCodexConfigFromArchive({ archive: archived, paths, current: readFileSync(f.config), namespace: observed === 'removed' ? 'absent' : 'detent', tracked: false });
+    if (proposal.kind !== 'change' || proposal.after === null) throw new Error('archive proposal unavailable');
+    const expected = outside + (observed === 'removed' ? cleanedBytes + '\n' + original.toString().slice(tomlBefore.length + 1) : original.toString());
+    expect(proposal.after.toString()).toBe(expected);
+    const restoreEdits: CheckoutEdit[] = [{ ...f.edits[1]!, beforeHash: proposal.beforeHash, after: proposal.after }];
+    const restoreInput = request(restoreEdits);
+    restoreInput.ownedBlockHashes.codexConfig = proposal.ownedBlockHash!;
+    expect(() => w.prepare(4, f.root, f.capability, f.scope, undefined, restoreInput)).toThrow(/fresh consent/i);
+    w.prepare(4, f.root, f.capability, f.scope, consent, restoreInput);
+    applyCheckoutJournal(w, 5, f.root, restoreEdits, () => true);
+    await expect(verifyAndActivateCheckoutJournal(w, 6, f.root, restoreEdits, async () => false)).rejects.toThrow(/not verified/i);
+    expect(w.read()).toMatchObject({ revision: 6, revokedAt: 3, checkoutReceipts: [], checkoutCleanup: [archived], checkoutIntent: { completed: 1 } });
+    const active = await verifyAndActivateCheckoutJournal(w, 6, f.root, restoreEdits, async () => true);
+    expect(active).toMatchObject({ revision: 7, revokedAt: 3, checkoutCleanup: [], checkoutIntent: null, checkoutReceipts: [{ approval: consent, revokedAt: 3 }] });
+    expect(file(f.config)).toBe(expected);
+  });
+});
+
+test('refuses a different pin before repeated cancellation can replace archived block proof', async () => {
+  const f = fixture();
+  const paths = { entrypoint: join(f.dataRoot, 'packages', f.capability.version, f.capability.digest, generation, 'dist', 'cli.js'), registration: f.path };
+  const planned = planCodexConfig({ mode: 'setup', current: Buffer.from(tomlBefore), pin: { node: f.scope.nodeExecutable, ...paths }, ownedBlockHash: null, namespace: 'absent', tracked: false, history: null });
+  if (planned.kind !== 'change' || planned.after === null || planned.ownedBlockHash === null) throw new Error('fixture plan unavailable');
+  const original = planned.after.toString();
+  const edits: CheckoutEdit[] = [{ ...f.edits[1]!, after: planned.after }];
+  const input = request(edits);
+  input.ownedBlockHashes.codexConfig = planned.ownedBlockHash;
+  await run(f, w => {
+    w.prepare(null, f.root, f.capability, f.scope, consent, input);
+    applyCheckoutJournal(w, 1, f.root, edits, () => true);
+    w.revoke(2);
+  });
+  const cleaned = original.replace('approval_mode = "approve"\n', '');
+  writeFileSync(f.config, cleaned);
+  await run(f, w => w.cleaned(3, f.root));
+  const archive = JSON.parse(file(f.path)).checkoutCleanup[0];
+  await run(f, w => {
+    const before = file(f.path);
+    const other = { ...f.capability, version: '2.0.0', digest: 'b'.repeat(64) };
+    expect(() => w.prepare(4, f.root, other, f.scope, consent, request(edits, nextGeneration))).toThrow(/archived.*baseline/i);
+    expect(() => w.prepare(4, f.root, f.capability, f.scope, consent, { ...input, generation: nextGeneration })).toThrow(/archived.*baseline/i);
+    expect(() => w.prepare(4, f.root, f.capability, { ...f.scope, nodeExecutable: join(f.base, 'different-node.exe') }, consent, input)).toThrow(/archived.*baseline/i);
+    expect(() => w.prepare(4, f.root, f.capability, f.scope, consent, { ...input, ownedBlockHashes: { ...input.ownedBlockHashes, codexConfig: 'e'.repeat(64) } })).toThrow(/archived.*baseline/i);
+    expect(file(f.path)).toBe(before);
+    const proposal = planCodexConfigFromArchive({ archive: w.read()!.checkoutCleanup[0]!, paths, current: readFileSync(f.config), namespace: 'detent', tracked: false });
+    if (proposal.kind !== 'change' || proposal.after === null) throw new Error('archive proposal unavailable');
+    const retry = [{ ...edits[0]!, beforeHash: proposal.beforeHash, after: proposal.after }];
+    const retryInput = { ...request(retry), ownedBlockHashes: input.ownedBlockHashes };
+    w.prepare(4, f.root, f.capability, f.scope, consent, retryInput);
+    const tampered = w.read()!;
+    tampered.checkoutIntent!.pin.generation = nextGeneration;
+    expect(() => parseProtectedRecord(tampered)).toThrow(/archived.*baseline/i);
+    w.revoke(5); // Second cancellation occurs before the native step.
+  });
+  const outside = '# later outside comment\r\n';
+  writeFileSync(f.config, outside + cleaned);
+  const canceled = JSON.parse(file(f.path));
+  expect(canceled.checkoutCleanup[0]).toMatchObject({ cutoff: 6, pin: archive.pin, ownedBlockHash: archive.ownedBlockHash });
+  expect(canceled.checkoutReceipts).toEqual([]);
+  await run(f, w => {
+    const stillOwned = planCodexConfigFromArchive({ archive: w.read()!.checkoutCleanup[0]!, paths, current: readFileSync(f.config), namespace: 'detent', tracked: false });
+    expect(stillOwned).toMatchObject({ kind: 'change', after: Buffer.from(outside + original), ownedBlockHash: archive.ownedBlockHash });
+  });
+  expect(file(f.config)).toBe(outside + cleaned);
+});
+
 async function installFirst(f: Fixture) {
   await expect(run(f, async w => {
     prepare(w, f);
-    applyCheckoutJournal(w, 1, f.root, f.edits);
+    applyCheckoutJournal(w, 1, f.root, f.edits, () => true);
     return verifyAndActivateCheckoutJournal(w, 3, f.root, f.edits, async () => true);
   })).resolves.toMatchObject({ status: 'ok', value: { revision: 4 } });
 }
 
 async function applyUntilRename(f: Fixture, expected: number, edits: readonly CheckoutEdit[]) {
   faults.afterRename = () => { throw new Error('interrupted before TOML checkpoint'); };
-  await expect(run(f, w => applyCheckoutJournal(w, expected, f.root, edits))).rejects.toThrow('interrupted before TOML checkpoint');
+  await expect(run(f, w => applyCheckoutJournal(w, expected, f.root, edits, () => true))).rejects.toThrow('interrupted before TOML checkpoint');
 }
 
 async function applyUntilCheckpoint(f: Fixture, expected: number, edits: readonly CheckoutEdit[]) {
-  await expect(run(f, w => applyCheckoutJournal(w, expected, f.root, edits))).resolves.toMatchObject({ status: 'ok', value: { revision: expected + 1 } });
+  await expect(run(f, w => applyCheckoutJournal(w, expected, f.root, edits, () => true))).resolves.toMatchObject({ status: 'ok', value: { revision: expected + 1 } });
 }
 
 describe('checkout journal', () => {
@@ -155,7 +334,7 @@ describe('checkout journal', () => {
     expect(file(f.ignore)).toBe(ignoreBefore);
     expect(file(f.config)).toBe(tomlBefore);
     expect(file(f.path)).not.toContain('foreign TOML');
-    await expect(run(f, w => applyCheckoutJournal(w, 1, f.root, f.edits))).resolves.toMatchObject({
+    await expect(run(f, w => applyCheckoutJournal(w, 1, f.root, f.edits, () => true))).resolves.toMatchObject({
       status: 'ok', value: { revision: 3, worktrees: [{ root: f.root, state: 'pending' }], checkoutIntent: { completed: 2 } },
     });
     expect(file(f.ignore)).toBe(ignoreAfter);
@@ -167,13 +346,13 @@ describe('checkout journal', () => {
     await expect(run(f, w => {
       prepare(w, f);
       faults.afterStage = () => { throw new Error('interrupted after stage'); };
-      return applyCheckoutJournal(w, 1, f.root, f.edits);
+      return applyCheckoutJournal(w, 1, f.root, f.edits, () => true);
     })).rejects.toThrow('interrupted after stage');
     expect(file(f.ignore)).toBe(ignoreBefore);
     expect(file(f.config)).toBe(tomlBefore);
     expect(readdirSync(f.root).sort()).toEqual(['.codex', '.git', '.gitignore']);
     expect(JSON.parse(file(f.path))).toMatchObject({ revision: 1, checkoutIntent: { completed: 0 } });
-    await expect(run(f, w => applyCheckoutJournal(w, 1, f.root, f.edits))).resolves.toMatchObject({ value: { revision: 3, checkoutIntent: { completed: 2 } } });
+    await expect(run(f, w => applyCheckoutJournal(w, 1, f.root, f.edits, () => true))).resolves.toMatchObject({ value: { revision: 3, checkoutIntent: { completed: 2 } } });
     expect(file(f.ignore)).toBe(ignoreAfter);
     expect(file(f.config)).toBe(tomlAfter);
   });
@@ -183,14 +362,14 @@ describe('checkout journal', () => {
     await expect(run(f, w => {
       prepare(w, f);
       faults.afterRename = () => { throw new Error('interrupted after rename'); };
-      return applyCheckoutJournal(w, 1, f.root, f.edits);
+      return applyCheckoutJournal(w, 1, f.root, f.edits, () => true);
     })).rejects.toThrow('interrupted after rename');
     expect(file(f.ignore)).toBe(ignoreAfter);
     expect(file(f.config)).toBe(tomlBefore);
     expect(JSON.parse(file(f.path))).toMatchObject({ revision: 1, checkoutIntent: { completed: 0 } });
     const inode = lstatSync(f.ignore, { bigint: true }).ino;
     faults.afterRename = path => expect(path).toBe(f.config);
-    await expect(run(f, w => applyCheckoutJournal(w, 1, f.root, f.edits))).resolves.toMatchObject({ value: { revision: 3, checkoutIntent: { completed: 2 } } });
+    await expect(run(f, w => applyCheckoutJournal(w, 1, f.root, f.edits, () => true))).resolves.toMatchObject({ value: { revision: 3, checkoutIntent: { completed: 2 } } });
     expect(lstatSync(f.ignore, { bigint: true }).ino).toBe(inode);
     expect(file(f.config)).toBe(tomlAfter);
   });
@@ -199,7 +378,7 @@ describe('checkout journal', () => {
     const f = fixture();
     await run(f, w => prepare(w, f));
     writeFileSync(f.config, '# foreign third bytes\r\n');
-    await expect(run(f, w => applyCheckoutJournal(w, 1, f.root, f.edits))).rejects.toThrow(/checkout.*bytes/i);
+    await expect(run(f, w => applyCheckoutJournal(w, 1, f.root, f.edits, () => true))).rejects.toThrow(/checkout.*bytes/i);
     expect(file(f.ignore)).toBe(ignoreBefore);
     expect(file(f.config)).toBe('# foreign third bytes\r\n');
     expect(JSON.parse(file(f.path))).toMatchObject({ revision: 1, checkoutReceipts: [], checkoutIntent: { completed: 0 } });
@@ -209,7 +388,7 @@ describe('checkout journal', () => {
     const f = fixture();
     await run(f, async w => {
       prepare(w, f);
-      applyCheckoutJournal(w, 1, f.root, f.edits);
+      applyCheckoutJournal(w, 1, f.root, f.edits, () => true);
       await verifyAndActivateCheckoutJournal(w, 3, f.root, f.edits, async () => true);
     });
     const original = JSON.parse(file(f.path)).checkoutReceipts;
@@ -220,7 +399,7 @@ describe('checkout journal', () => {
     ];
     await expect(run(f, async w => {
       expect(prepare(w, f, 4, edits, nextGeneration)).toMatchObject({ revision: 5, checkoutReceipts: original, worktrees: [{ state: 'pending' }] });
-      applyCheckoutJournal(w, 5, f.root, edits);
+      applyCheckoutJournal(w, 5, f.root, edits, () => true);
       return verifyAndActivateCheckoutJournal(w, 7, f.root, edits, async () => { throw new Error('interrupted after native write'); });
     })).rejects.toThrow('interrupted after native write');
     expect(file(f.ignore)).toBe(ignoreAfter);
@@ -245,7 +424,7 @@ describe('checkout journal', () => {
     const edits = [f.edits[0]!, { subject: 'manifest', path: '.detent/manifest.json', beforeHash: null, after: null } as const, f.edits[1]!];
     await expect(run(f, w => {
       prepare(w, f, null, edits);
-      return applyCheckoutJournal(w, 1, f.root, edits);
+      return applyCheckoutJournal(w, 1, f.root, edits, () => true);
     })).resolves.toMatchObject({ value: { revision: 4, checkoutIntent: { completed: 3 } } });
     expect(existsSync(join(f.root, '.detent'))).toBe(false);
     expect(file(f.ignore)).toBe(ignoreAfter);
@@ -258,7 +437,7 @@ describe('checkout journal', () => {
     await expect(run(f, w => {
       prepare(w, f);
       faults.afterStageRead = path => { staged = path; writeFileSync(path, 'foreign staged replacement bytes'); };
-      return applyCheckoutJournal(w, 1, f.root, f.edits);
+      return applyCheckoutJournal(w, 1, f.root, f.edits, () => true);
     })).rejects.toThrow(/staged checkout file changed/i);
     expect(file(staged)).toBe('foreign staged replacement bytes');
     expect(file(f.ignore)).toBe(ignoreBefore);
@@ -271,7 +450,7 @@ describe('checkout journal', () => {
     await expect(run(f, w => {
       prepare(w, f);
       faults.afterStageRead = () => writeFileSync(f.ignore, '# foreign edit during staged read\r\n');
-      return applyCheckoutJournal(w, 1, f.root, f.edits);
+      return applyCheckoutJournal(w, 1, f.root, f.edits, () => true);
     })).rejects.toThrow(/checkout bytes or identity changed/i);
     expect(file(f.ignore)).toBe('# foreign edit during staged read\r\n');
     expect(file(f.config)).toBe(tomlBefore);
@@ -290,7 +469,7 @@ describe('checkout journal', () => {
     await expect(run(f, w => {
       prepare(w, f, 4, edits, nextGeneration);
       faults.afterStage = () => writeFileSync(f.ignore, foreign);
-      return applyCheckoutJournal(w, 5, f.root, edits);
+      return applyCheckoutJournal(w, 5, f.root, edits, () => true);
     })).rejects.toThrow(/checkout bytes or identity changed: .gitignore/i);
     expect(file(f.ignore)).toBe(foreign);
     expect(file(f.config)).toBe(tomlAfter);
@@ -303,7 +482,7 @@ describe('checkout journal', () => {
     await expect(run(f, w => {
       prepare(w, f);
       faults.afterStage = () => writeFileSync(f.config, foreign);
-      return applyCheckoutJournal(w, 1, f.root, f.edits);
+      return applyCheckoutJournal(w, 1, f.root, f.edits, () => true);
     })).rejects.toThrow(/checkout bytes or identity changed: .codex\/config.toml/i);
     expect(file(f.ignore)).toBe(ignoreBefore);
     expect(file(f.config)).toBe(foreign);
@@ -316,7 +495,7 @@ describe('checkout journal', () => {
     await expect(run(f, w => {
       prepare(w, f);
       faults.afterRegistrationStage = () => writeFileSync(f.config, foreign);
-      return applyCheckoutJournal(w, 1, f.root, f.edits);
+      return applyCheckoutJournal(w, 1, f.root, f.edits, () => true);
     })).rejects.toThrow(/checkout bytes or identity changed: .codex\/config.toml/i);
     expect(file(f.ignore)).toBe(ignoreAfter);
     expect(file(f.config)).toBe(foreign);
@@ -337,7 +516,7 @@ describe('checkout journal', () => {
         writeFileSync(f.config, tomlBefore);
         writeFileSync(join(dirname(f.config), abandonedName), 'foreign lookalike temp');
       };
-      return applyCheckoutJournal(w, 1, f.root, configOnly);
+      return applyCheckoutJournal(w, 1, f.root, configOnly, () => true);
     })).rejects.toThrow(/checkout ancestor changed/i);
     expect(file(f.config)).toBe(tomlBefore);
     expect(file(join(moved, 'config.toml'))).toBe(tomlBefore);
@@ -352,7 +531,7 @@ describe('checkout journal', () => {
     await expect(run(f, w => {
       prepare(w, f);
       faults.afterStage = () => { foreign = file(f.path) + '\n'; writeFileSync(f.path, foreign); };
-      return applyCheckoutJournal(w, 1, f.root, f.edits);
+      return applyCheckoutJournal(w, 1, f.root, f.edits, () => true);
     })).rejects.toThrow(/registration bytes changed/i);
     expect(file(f.path)).toBe(foreign);
     expect(file(f.ignore)).toBe(ignoreBefore);
@@ -369,7 +548,7 @@ describe('checkout journal', () => {
         foreign = JSON.stringify({ pid: process.pid, token: randomUUID(), state: 'held' });
         writeFileSync(f.owner, foreign);
       };
-      expect(() => applyCheckoutJournal(w, 1, f.root, f.edits)).toThrow(/ownership changed/i);
+      expect(() => applyCheckoutJournal(w, 1, f.root, f.edits, () => true)).toThrow(/ownership changed/i);
     })).rejects.toThrow(/ownership changed/i);
     expect(file(f.owner)).toBe(foreign);
     expect(file(f.ignore)).toBe(ignoreBefore);
@@ -384,7 +563,7 @@ describe('checkout journal', () => {
       expect(() => w.checkpoint(1, f.root, 2)).toThrow(/next step/i);
       expect(() => w.checkpoint(1, f.base, 1)).toThrow(/current intent/i);
       expect(() => w.activate(1, f.root, { transactionId: pending.checkoutIntent!.id, assertCheckoutCurrent() {} })).toThrow(/complete verified/i);
-      applyCheckoutJournal(w, 1, f.root, f.edits);
+      applyCheckoutJournal(w, 1, f.root, f.edits, () => true);
       expect(() => w.activate(3, f.root)).toThrow(/complete verified/i);
       expect(() => w.activate(3, f.root, { transactionId: 'f'.repeat(64), assertCheckoutCurrent() {} })).toThrow(/complete verified/i);
     });
@@ -397,7 +576,7 @@ describe('checkout journal', () => {
     const f = fixture();
     const before = await run(f, async w => {
       prepare(w, f);
-      applyCheckoutJournal(w, 1, f.root, f.edits);
+      applyCheckoutJournal(w, 1, f.root, f.edits, () => true);
       return verifyAndActivateCheckoutJournal(w, 3, f.root, f.edits, async () => true);
     });
     expect(before.status).toBe('ok');
@@ -408,7 +587,7 @@ describe('checkout journal', () => {
     ];
     await expect(run(f, w => {
       prepare(w, f, 4, edits, nextGeneration);
-      applyCheckoutJournal(w, 5, f.root, edits);
+      applyCheckoutJournal(w, 5, f.root, edits, () => true);
       return verifyAndActivateCheckoutJournal(w, 7, f.root, edits, async () => {
         await Promise.resolve();
         writeFileSync(f.config, '# independent edit after native read\r\n');
@@ -425,7 +604,7 @@ describe('checkout journal', () => {
     const foreign = '# native destination changed before registration rename\r\n';
     await expect(run(f, w => {
       prepare(w, f);
-      applyCheckoutJournal(w, 1, f.root, f.edits);
+      applyCheckoutJournal(w, 1, f.root, f.edits, () => true);
       faults.afterRegistrationStage = () => writeFileSync(f.config, foreign);
       return verifyAndActivateCheckoutJournal(w, 3, f.root, f.edits, async () => true);
     })).rejects.toThrow(/checkout bytes or identity changed/i);
@@ -439,7 +618,7 @@ describe('checkout journal', () => {
     const f = fixture();
     await expect(run(f, w => {
       prepare(w, f);
-      applyCheckoutJournal(w, 1, f.root, f.edits);
+      applyCheckoutJournal(w, 1, f.root, f.edits, () => true);
       return verifyAndActivateCheckoutJournal(w, 3, f.root, f.edits, async () => {
         await Promise.resolve();
         w.revoke(3);
@@ -508,7 +687,7 @@ describe('checkout journal', () => {
     planned.ownedBlockHashes.codexConfig = ownedBlockHash;
     await run(f, async w => {
       w.prepare(null, f.root, f.capability, f.scope, consent, planned);
-      applyCheckoutJournal(w, 1, f.root, edits);
+      applyCheckoutJournal(w, 1, f.root, edits, () => true);
       await verifyAndActivateCheckoutJournal(w, 2, f.root, edits, async () => true);
       w.revoke(3);
     });
@@ -531,7 +710,7 @@ describe('checkout journal', () => {
     const edits = f.edits.slice(1);
     await run(f, w => {
       prepare(w, f, null, edits);
-      applyCheckoutJournal(w, 1, f.root, edits);
+      applyCheckoutJournal(w, 1, f.root, edits, () => true);
       w.revoke(2);
     });
     writeFileSync(f.config, tomlBefore);
@@ -548,7 +727,7 @@ describe('checkout journal', () => {
       expect(() => w.prepare(5, f.root, f.capability, f.scope, undefined, request(edits))).toThrow(/checkout restoration requires fresh consent/i);
       expect(w.read()).toEqual(renewed);
       prepare(w, f, 5, edits);
-      applyCheckoutJournal(w, 6, f.root, edits);
+      applyCheckoutJournal(w, 6, f.root, edits, () => true);
       const restored = await verifyAndActivateCheckoutJournal(w, 7, f.root, edits, async () => true);
       expect(restored).toMatchObject({ revision: 8, checkoutCleanup: [], checkoutReceipts: [{ root: f.root, revokedAt: 3, approval: consent }] });
     });
@@ -559,7 +738,7 @@ describe('checkout journal', () => {
     const f = fixture();
     await run(f, async w => {
       prepare(w, f);
-      applyCheckoutJournal(w, 1, f.root, f.edits);
+      applyCheckoutJournal(w, 1, f.root, f.edits, () => true);
       await verifyAndActivateCheckoutJournal(w, 3, f.root, f.edits, async () => true);
     });
     const receipts = JSON.parse(file(f.path)).checkoutReceipts;
@@ -571,7 +750,7 @@ describe('checkout journal', () => {
       const pending = prepare(w, f, 4, edits, nextGeneration);
       expect(() => w.prepare(5, join(f.base, 'other-checkout'), f.capability, f.scope, consent, request(edits))).toThrow(/another checkout transaction/i);
       expect(w.read()).toEqual(pending);
-      applyCheckoutJournal(w, 5, f.root, edits);
+      applyCheckoutJournal(w, 5, f.root, edits, () => true);
       return verifyAndActivateCheckoutJournal(w, 7, f.root, edits, async () => {
         await expect(run(f, peer => peer.revoke(7))).resolves.toEqual({ status: 'busy' });
         return false;
@@ -579,8 +758,8 @@ describe('checkout journal', () => {
     })).rejects.toThrow(/native configuration was not verified/i);
     await expect(run(f, w => w.revoke(7))).resolves.toMatchObject({ value: { revision: 8, enabled: false, revokedAt: 8, checkoutReceipts: receipts, checkoutIntent: null } });
     await run(f, async w => {
-      expect(() => applyCheckoutJournal(w, 7, f.root, edits)).toThrow(/expected revision/i);
-      expect(() => applyCheckoutJournal(w, 8, f.root, edits)).toThrow(/no current intent/i);
+      expect(() => applyCheckoutJournal(w, 7, f.root, edits, () => true)).toThrow(/expected revision/i);
+      expect(() => applyCheckoutJournal(w, 8, f.root, edits, () => true)).toThrow(/no current intent/i);
       await expect(verifyAndActivateCheckoutJournal(w, 8, f.root, edits, async () => true)).rejects.toThrow(/no current intent/i);
       expect(() => w.prepare(8, f.root, f.capability, f.scope, undefined, request(edits, nextGeneration))).toThrow(/fresh consent/i);
       expect(w.read()).toMatchObject({ revision: 8, revokedAt: 8, worktrees: [{ state: 'pending' }], checkoutReceipts: receipts, checkoutIntent: null });

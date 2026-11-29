@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { chmodSync, copyFileSync, ftruncateSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, symlinkSync, writeFileSync, writeSync, closeSync, renameSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
-import { projectIdFor, scopeHashFor, type ProjectBinding, type Scope } from '../runtime/project-record.js';
+import { projectIdFor, scopeHashFor, type ProjectBinding, type ProtectedRecord, type Scope } from '../runtime/project-record.js';
 import { projectRegistrationPath, withProjectWriter } from '../runtime/project-writer.js';
 import { gitEnvironment, parseRegistration, readAdmission, type ProjectRegistration } from './registration.js';
 
@@ -116,7 +116,6 @@ describe('protected checkout metadata admission', () => {
     ['prior standard contract', { setupPolicy: 'standard-contract-v1' }, /setup policy/i],
     ['strict policy', { setupPolicy: 'strict-v1' }, /setup policy/i],
     ['prototype policy', { setupPolicy: 'prototype' }, /setup policy/i],
-    ['old scope hash', { scopeHash: 'e6840075cfc7f8a086b0d41d6a7c8be72c62f930067ecd8500490893a89ad689' }, /scope hash/i],
     ['host evidence', { nativeProtectionVerified: true }, /scope.*unknown/i],
   ] as const)('rejects %s in the protected record', async (_label, fields, error) => {
     const f = protectedFixture();
@@ -126,6 +125,39 @@ describe('protected checkout metadata admission', () => {
     writeFileSync(f.registrationPath, bytes);
     await expect(readAdmission(f.registrationPath, f.main, identity)).rejects.toThrow(error);
     await expect(withProjectWriter(f.base, f.binding, w => w.revoke(1))).rejects.toThrow(error);
+    expect(readFileSync(f.registrationPath, 'utf8')).toBe(bytes);
+  });
+
+  test('rejects the retired scope preimage for this exact protected binding', async () => {
+    const f = protectedFixture();
+    const { protectedRegistration: record, binding } = f;
+    const scope = record.scopes[0]!;
+    const reviewers = record.capabilities[0]!.reviewers.map(({ provider, id, executable, model }) => [provider, id, executable, model]);
+    const retired = JSON.stringify(['detent-cross-review-scope-v3', scope.consumerScope, 'standard-contract-v1',
+      record.projectId, binding.mainRoot, binding.gitCommonDir, [binding.gitCommonIdentity.dev, binding.gitCommonIdentity.ino],
+      binding.gitExecutable, scope.nodeExecutable, identity.version, identity.digest, 'cross_review', 'approve', 'committed-text-only', reviewers]);
+    const oldHash = createHash('sha256').update(retired).digest('hex');
+    expect(oldHash).not.toBe(scope.scopeHash);
+    const bytes = JSON.stringify({ ...record, scopes: [{ ...scope, scopeHash: oldHash }] });
+    writeFileSync(f.registrationPath, bytes);
+    await expect(readAdmission(f.registrationPath, f.main, identity)).rejects.toThrow(/scope hash/i);
+    await expect(withProjectWriter(f.base, binding, w => w.read())).rejects.toThrow(/scope hash/i);
+    expect(readFileSync(f.registrationPath, 'utf8')).toBe(bytes);
+  });
+
+  test.each(['no-cutoff', 'active-cleanup'] as const)('denies inconsistent %s cleanup metadata before admission or writer mutation', async kind => {
+    const f = protectedFixture();
+    const record = structuredClone(f.protectedRegistration) as ProtectedRecord;
+    record.cleanupPending = [f.main];
+    if (kind === 'no-cutoff') record.worktrees[0]!.state = 'pending';
+    else {
+      Object.assign(record, { revision: 3, revokedAt: 1 });
+      record.checkoutReceipts.forEach(receipt => Object.assign(receipt, { verifiedRevision: 2, revokedAt: 1 }));
+    }
+    const bytes = JSON.stringify(record);
+    writeFileSync(f.registrationPath, bytes);
+    await expect(readAdmission(f.registrationPath, f.main, identity)).rejects.toThrow(/cleanup.*cutoff.*pending/i);
+    await expect(withProjectWriter(f.base, f.binding, w => w.read())).rejects.toThrow(/cleanup.*cutoff.*pending/i);
     expect(readFileSync(f.registrationPath, 'utf8')).toBe(bytes);
   });
 

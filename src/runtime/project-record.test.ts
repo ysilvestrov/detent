@@ -224,6 +224,8 @@ describe('protected project records', () => {
     ['string cutoff', value => ({ ...value, revokedAt: '1' })],
     ['noninventory cleanup', value => ({ ...value, cleanupPending: [join(paths.mainRoot, 'unknown')] })],
     ['duplicate cleanup', value => ({ ...value, cleanupPending: [paths.mainRoot, paths.mainRoot] })],
+    ['cleanup without cutoff', value => ({ ...value, worktrees: value.worktrees.map(tree => ({ ...tree, state: 'pending' })), cleanupPending: [paths.mainRoot] })],
+    ['active root pending cleanup', value => ({ ...value, revision: 5, revokedAt: 2, checkoutReceipts: value.checkoutReceipts.map(receipt => ({ ...receipt, revokedAt: 2 })), cleanupPending: [paths.mainRoot] })],
     ['relative cleanup', value => ({ ...value, cleanupPending: ['repo'] })],
     ['nonarray scopes', value => ({ ...value, scopes: {} })],
     ['nonarray cleanup', value => ({ ...value, cleanupPending: {} })],
