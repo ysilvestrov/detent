@@ -57,7 +57,7 @@ function bindingFor(f: ReturnType<typeof fixture>): ProjectBinding {
 function protectedFixture(layout: 'ordinary' | 'separate' = 'ordinary') {
   const f = fixture(layout);
   const binding = bindingFor(f);
-  const scope: Scope = { consumerScope: 'codex-local-project', setupPolicy: 'standard-contract-v1', nodeExecutable: realpathSync.native(process.execPath) };
+  const scope: Scope = { consumerScope: 'codex-local-project', setupPolicy: 'standard-contract-v2', nodeExecutable: realpathSync.native(process.execPath) };
   const reviewer = { ...f.registration.capabilities[0]!.reviewers[0]!, provider: 'anthropic' as const, model: 'claude-haiku-5-5' as const };
   const capability = { ...identity, reviewers: [reviewer] };
   const scopeHash = scopeHashFor(binding, capability, scope);
@@ -65,9 +65,9 @@ function protectedFixture(layout: 'ordinary' | 'separate' = 'ordinary') {
     ...f.registration, ...binding, schemaVersion: 2, projectId: projectIdFor(binding),
     capabilities: [capability],
     scopes: [{ ...identity, ...scope, source: 'interactive-user', operatorAssumption: ':workspace', scopeHash }],
-    cleanupPending: [], revokedAt: null, checkoutIntent: null,
+    cleanupPending: [], revokedAt: null, checkoutIntent: null, checkoutCleanup: [],
     checkoutReceipts: f.registration.worktrees.map(({ root }) => ({
-      root, pin: { ...identity, generation: '00000000-0000-4000-8000-000000000001' }, scopeHash,
+      root, pin: { ...identity, generation: '00000000-0000-4000-8000-000000000001', nodeExecutable: scope.nodeExecutable }, scopeHash,
       verifiedRevision: 1, revokedAt: null, transactionId: 'c'.repeat(64),
       ownedBlockHashes: { agents: null, claude: null, configIgnore: null, codexConfig: 'd'.repeat(64) }, approval: null,
     })),
@@ -102,7 +102,7 @@ describe('protected checkout metadata admission', () => {
     const bytes = JSON.stringify({
       ...f.registration, ...binding, schemaVersion: 2, projectId,
       scopes: [{ ...identity, hosts, nodeExecutable, source: 'interactive-user', scopeHash: createHash('sha256').update(legacyPreimage).digest('hex') }],
-      cleanupPending: [], revokedAt: null, checkoutReceipts: [], checkoutIntent: null,
+      cleanupPending: [], revokedAt: null, checkoutReceipts: [], checkoutIntent: null, checkoutCleanup: [],
     });
     const registrationPath = projectRegistrationPath(f.base, binding);
     mkdirSync(dirname(registrationPath), { recursive: true });
@@ -113,6 +113,7 @@ describe('protected checkout metadata admission', () => {
   });
 
   test.each([
+    ['prior standard contract', { setupPolicy: 'standard-contract-v1' }, /setup policy/i],
     ['strict policy', { setupPolicy: 'strict-v1' }, /setup policy/i],
     ['prototype policy', { setupPolicy: 'prototype' }, /setup policy/i],
     ['old scope hash', { scopeHash: 'e6840075cfc7f8a086b0d41d6a7c8be72c62f930067ecd8500490893a89ad689' }, /scope hash/i],

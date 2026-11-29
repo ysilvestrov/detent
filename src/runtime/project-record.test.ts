@@ -16,12 +16,12 @@ const binding: ProjectBinding = {
   gitCommonIdentity: { dev: '0', ino: '9007199254740993' },
 };
 const capability = { ...identity, reviewers: [{ provider: 'anthropic' as const, id: 'claude' as const, executable: paths.reviewer, model: 'claude-haiku-5-5' as const }] };
-const scope: Scope = { consumerScope: 'codex-local-project', setupPolicy: 'standard-contract-v1', nodeExecutable: paths.nodeExecutable };
+const scope: Scope = { consumerScope: 'codex-local-project', setupPolicy: 'standard-contract-v2', nodeExecutable: paths.nodeExecutable };
 const approval = { source: 'interactive-user' as const, operatorAssumption: ':workspace' as const };
 const generation = '00000000-0000-4000-8000-000000000001';
 const ownedBlockHashes = { agents: null, claude: null, configIgnore: null, codexConfig: 'c'.repeat(64) };
-const inertCheckoutReceipt = (root: string, scopeHash: string, verifiedRevision: number): CheckoutReceipt => ({
-  root, pin: { ...identity, generation }, scopeHash, verifiedRevision, revokedAt: null, transactionId: 'd'.repeat(64), ownedBlockHashes, approval,
+const inertCheckoutReceipt = (root: string, scopeHash: string, verifiedRevision: number, nodeExecutable = scope.nodeExecutable): CheckoutReceipt => ({
+  root, pin: { ...identity, generation, nodeExecutable }, scopeHash, verifiedRevision, revokedAt: null, transactionId: 'd'.repeat(64), ownedBlockHashes, approval,
 });
 
 function record(): ProtectedRecord {
@@ -31,7 +31,7 @@ function record(): ProtectedRecord {
     capabilities: [structuredClone(capability)],
     worktrees: [{ root: paths.mainRoot, configPath: join(paths.mainRoot, '.codex', 'config.toml'), ...identity, state: 'active' }],
     scopes: [{ ...identity, ...scope, scopeHash, ...approval }], cleanupPending: [], revokedAt: null,
-    checkoutReceipts: [inertCheckoutReceipt(paths.mainRoot, scopeHash, 3)], checkoutIntent: null,
+    checkoutReceipts: [inertCheckoutReceipt(paths.mainRoot, scopeHash, 3)], checkoutIntent: null, checkoutCleanup: [],
   };
 }
 
@@ -58,21 +58,21 @@ describe('protected project scope hashing', () => {
   // Literal UTF-8 preimages were hashed independently with .NET SHA-256.
   test.skipIf(process.platform === 'win32')('pins the POSIX scope definition to an independent literal vector', () => {
     const projectPreimage = '["/repo","/repo/.git"]';
-    const scopePreimage = '["detent-cross-review-scope-v3","codex-local-project","standard-contract-v1","f0abc302e0dbe8f81d66f41e35764729bf99a7f5b0a01e8eda57c16853e591ec","/repo","/repo/.git",["0","9007199254740993"],"/usr/bin/git","/usr/bin/node","1.2.3","aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","cross_review","approve","committed-text-only",[["anthropic","claude","/opt/bin/claude","claude-haiku-5-5"]]]';
+    const scopePreimage = '["detent-cross-review-scope-v3","codex-local-project","standard-contract-v2","f0abc302e0dbe8f81d66f41e35764729bf99a7f5b0a01e8eda57c16853e591ec","/repo","/repo/.git",["0","9007199254740993"],"/usr/bin/git","/usr/bin/node","1.2.3","aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","cross_review","approve","committed-text-only",[["anthropic","claude","/opt/bin/claude","claude-haiku-5-5"]]]';
     expect(createHash('sha256').update(projectPreimage).digest('hex')).toBe('f0abc302e0dbe8f81d66f41e35764729bf99a7f5b0a01e8eda57c16853e591ec');
-    expect(createHash('sha256').update(scopePreimage).digest('hex')).toBe('f5bbcedfc2a60f18c4b5f00d8f287a868c850dd04406b1ffac9e44423f0adc63');
+    expect(createHash('sha256').update(scopePreimage).digest('hex')).toBe('d7373d1105a531da332a2abbf26dfa442bdc97c1ae02bfa3b027ffff33726cc4');
     expect(projectIdFor(binding)).toBe('f0abc302e0dbe8f81d66f41e35764729bf99a7f5b0a01e8eda57c16853e591ec');
-    expect(scopeHashFor(binding, capability, scope)).toBe('f5bbcedfc2a60f18c4b5f00d8f287a868c850dd04406b1ffac9e44423f0adc63');
+    expect(scopeHashFor(binding, capability, scope)).toBe('d7373d1105a531da332a2abbf26dfa442bdc97c1ae02bfa3b027ffff33726cc4');
   });
 
   test.skipIf(process.platform !== 'win32')('pins single-separator Windows paths and case coding to an independent literal vector', () => {
     const projectPreimage = String.raw`["c:\\repo","c:\\repo\\.git"]`;
-    const scopePreimage = String.raw`["detent-cross-review-scope-v3","codex-local-project","standard-contract-v1","ef20d1b88846e1225e045639d24fe15eca9424304be8a8947e36517e626eb1a1","C:\\repo","C:\\repo\\.git",["0","9007199254740993"],"C:\\Program Files\\Git\\cmd\\git.exe","C:\\Program Files\\nodejs\\node.exe","1.2.3","aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","cross_review","approve","committed-text-only",[["anthropic","claude","C:\\Tools\\claude.exe","claude-haiku-5-5"]]]`;
+    const scopePreimage = String.raw`["detent-cross-review-scope-v3","codex-local-project","standard-contract-v2","ef20d1b88846e1225e045639d24fe15eca9424304be8a8947e36517e626eb1a1","C:\\repo","C:\\repo\\.git",["0","9007199254740993"],"C:\\Program Files\\Git\\cmd\\git.exe","C:\\Program Files\\nodejs\\node.exe","1.2.3","aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","cross_review","approve","committed-text-only",[["anthropic","claude","C:\\Tools\\claude.exe","claude-haiku-5-5"]]]`;
     expect(JSON.parse(projectPreimage)).toEqual([String.raw`c:\repo`, String.raw`c:\repo\.git`]);
     expect(createHash('sha256').update(projectPreimage).digest('hex')).toBe('ef20d1b88846e1225e045639d24fe15eca9424304be8a8947e36517e626eb1a1');
-    expect(createHash('sha256').update(scopePreimage).digest('hex')).toBe('4bdcd736ab2bce99515264b6eae065017190843de066da2c0c6cb66306aa1a3c');
+    expect(createHash('sha256').update(scopePreimage).digest('hex')).toBe('01f91b62515b5e4828d67e2911a1261d624250198d4abcaae6a9a981fedf7171');
     expect(projectIdFor(binding)).toBe('ef20d1b88846e1225e045639d24fe15eca9424304be8a8947e36517e626eb1a1');
-    expect(scopeHashFor(binding, capability, scope)).toBe('4bdcd736ab2bce99515264b6eae065017190843de066da2c0c6cb66306aa1a3c');
+    expect(scopeHashFor(binding, capability, scope)).toBe('01f91b62515b5e4828d67e2911a1261d624250198d4abcaae6a9a981fedf7171');
     const distinct = { ...binding, mainRoot: binding.mainRoot.toUpperCase(), gitCommonDir: binding.gitCommonDir.toUpperCase() };
     expect(projectIdFor(distinct)).toBe(projectIdFor(binding));
     expect(scopeHashFor(distinct, capability, scope)).not.toBe(scopeHashFor(binding, capability, scope));
@@ -81,13 +81,13 @@ describe('protected project scope hashing', () => {
   test.skipIf(process.platform === 'win32')('accepts a parsed protected record as a typed POSIX binding', () => {
     const parsed: ProtectedRecord = parseProtectedRecord(record());
     const protectedBinding: ProjectBinding = parsed;
-    expect(scopeHashFor(protectedBinding, capability, scope)).toBe('f5bbcedfc2a60f18c4b5f00d8f287a868c850dd04406b1ffac9e44423f0adc63');
+    expect(scopeHashFor(protectedBinding, capability, scope)).toBe('d7373d1105a531da332a2abbf26dfa442bdc97c1ae02bfa3b027ffff33726cc4');
   });
 
   test.skipIf(process.platform !== 'win32')('accepts a parsed protected record as a typed Windows binding', () => {
     const parsed: ProtectedRecord = parseProtectedRecord(record());
     const protectedBinding: ProjectBinding = parsed;
-    expect(scopeHashFor(protectedBinding, capability, scope)).toBe('4bdcd736ab2bce99515264b6eae065017190843de066da2c0c6cb66306aa1a3c');
+    expect(scopeHashFor(protectedBinding, capability, scope)).toBe('01f91b62515b5e4828d67e2911a1261d624250198d4abcaae6a9a981fedf7171');
   });
 
   test('excludes Git executable from project identity', () => {
@@ -126,6 +126,7 @@ describe('protected project scope hashing', () => {
   test.each([
     ['unknown consumer scope', { ...scope, consumerScope: 'codex-cli' }, /consumer scope/i],
     ['strict setup policy', { ...scope, setupPolicy: 'strict-v1' }, /setup policy/i],
+    ['prior standard contract', { ...scope, setupPolicy: 'standard-contract-v1' }, /setup policy/i],
   ] as const)('does not hash %s as supported consent', (_label, change, error) => {
     expect(() => scopeHashFor(binding, capability, change as unknown as Scope)).toThrow(error);
   });
@@ -155,8 +156,23 @@ describe('protected project records', () => {
     value.enabled = false;
     value.scopes = [];
     value.worktrees[0]!.state = 'pending';
+    value.revision = 4;
     value.revokedAt = value.revision;
     expect(parseProtectedRecord(value)).toEqual(value);
+  });
+
+  test.each([
+    [null, 3], [1, 3], [1, 4],
+  ])('rejects a historical cutoff %s with verification revision %s at or after revoke', (oldCutoff, verifiedRevision) => {
+    const value = record();
+    value.enabled = false;
+    value.scopes = [];
+    value.worktrees[0]!.state = 'pending';
+    value.revision = 4;
+    value.revokedAt = 3;
+    value.checkoutReceipts[0]!.revokedAt = oldCutoff;
+    value.checkoutReceipts[0]!.verifiedRevision = verifiedRevision!;
+    expect(() => parseProtectedRecord(value)).toThrow(/receipt chronology/i);
   });
 
   test('allows a missing scope only for a capability without an active checkout', () => {
@@ -222,7 +238,7 @@ describe('protected project records', () => {
     expect(() => parseProtectedRecord(value)).toThrow();
   });
 
-  test.each(['gitCommonIdentity', 'scopes', 'cleanupPending', 'revokedAt', 'projectId', 'checkoutReceipts', 'checkoutIntent'])('rejects missing required field %s', field => {
+  test.each(['gitCommonIdentity', 'scopes', 'cleanupPending', 'revokedAt', 'projectId', 'checkoutReceipts', 'checkoutIntent', 'checkoutCleanup'])('rejects missing required field %s', field => {
     const value = { ...record() } as Record<string, unknown>;
     delete value[field];
     expect(() => parseProtectedRecord(value)).toThrow();
@@ -287,7 +303,7 @@ function gitFixture() {
     capabilities: [fixtureCapability],
     worktrees: [{ root: fixtureBinding.mainRoot, configPath: join(fixtureBinding.mainRoot, '.codex', 'config.toml'), ...identity, state: 'active' }],
     scopes: [{ ...identity, ...fixtureScope, scopeHash, ...approval }], cleanupPending: [], revokedAt: null,
-    checkoutReceipts: [inertCheckoutReceipt(fixtureBinding.mainRoot, scopeHash, 1)], checkoutIntent: null,
+    checkoutReceipts: [inertCheckoutReceipt(fixtureBinding.mainRoot, scopeHash, 1, fixtureScope.nodeExecutable)], checkoutIntent: null, checkoutCleanup: [],
   };
   const registrationPath = join(base, 'registration.json');
   writeFileSync(registrationPath, JSON.stringify(registration));
@@ -344,7 +360,7 @@ describe('protected snapshot admission', () => {
   test('reads the same real Git fixture through the unchanged manual v1 format', async () => {
     const f = gitFixture();
     const { gitCommonIdentity: _metadata, scopes: _scopes, cleanupPending: _cleanup, revokedAt: _cutoff,
-      checkoutReceipts: _receipts, checkoutIntent: _intent, ...fields } = f.registration;
+      checkoutReceipts: _receipts, checkoutIntent: _intent, checkoutCleanup: _archive, ...fields } = f.registration;
     const manualCapability: Capability = { ...identity, reviewers: [{ id: 'claude', executable: f.fixtureCapability.reviewers[0]!.executable }] };
     const projected: ProjectRegistration = { ...fields, schemaVersion: 1, projectId: 'manual-v1', capabilities: [manualCapability] };
     writeFileSync(f.registrationPath, JSON.stringify(projected));

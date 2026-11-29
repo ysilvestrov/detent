@@ -5,11 +5,11 @@ import { safeComponent, sha256 } from './contract.js';
 
 type GitCommonIdentity = { dev: string; ino: string };
 export type ProjectBinding = Pick<ProjectRegistration, 'mainRoot' | 'gitCommonDir' | 'gitExecutable'> & { gitCommonIdentity: GitCommonIdentity };
-export type Scope = { consumerScope: 'codex-local-project'; setupPolicy: 'standard-contract-v1'; nodeExecutable: string };
+export type Scope = { consumerScope: 'codex-local-project'; setupPolicy: 'standard-contract-v2'; nodeExecutable: string };
 export type ConsentReceipt = { source: 'interactive-user' | 'native-host-approval'; operatorAssumption: ':workspace' };
 export type ScopeRecord = RuntimeIdentity & Scope & ConsentReceipt & { scopeHash: string };
 export type CheckoutStep = { subject: Subject | 'codexConfig'; path: string; beforeHash: string | null; afterHash: string | null };
-export type CheckoutPin = RuntimeIdentity & { generation: string };
+export type CheckoutPin = RuntimeIdentity & { generation: string; nodeExecutable: string };
 export type OwnedBlockHashes = { agents: string | null; claude: string | null; configIgnore: string | null; codexConfig: string };
 export type CheckoutIntentInput = { generation: string; steps: readonly CheckoutStep[]; ownedBlockHashes: OwnedBlockHashes };
 export type CheckoutReceipt = {
@@ -21,9 +21,13 @@ export type CheckoutIntent = {
   previousPin: CheckoutPin | null; previousReceiptHash: string | null; id: string;
   steps: readonly CheckoutStep[]; completed: number; ownedBlockHashes: OwnedBlockHashes; approval: ConsentReceipt | null;
 };
+export type CheckoutCleanup = {
+  root: string; cutoff: number; transactionId: string; previousReceiptHash: string | null;
+  pin: CheckoutPin; beforeHash: string | null; afterHash: string; ownedBlockHash: string;
+};
 export type ProtectedRecord = Omit<ProjectRegistration, 'schemaVersion' | 'capabilities'> & ProjectBinding & {
   schemaVersion: 2; capabilities: ProtectedCapability[]; scopes: ScopeRecord[]; cleanupPending: string[]; revokedAt: number | null;
-  checkoutReceipts: CheckoutReceipt[]; checkoutIntent: CheckoutIntent | null;
+  checkoutReceipts: CheckoutReceipt[]; checkoutIntent: CheckoutIntent | null; checkoutCleanup: CheckoutCleanup[];
 };
 
 const object = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -59,7 +63,7 @@ export function projectIdFor(binding: ProjectBinding): string {
 
 function parseScope(value: Record<string, unknown>): Scope {
   if (value.consumerScope !== 'codex-local-project') throw new Error('unsupported protected consumer scope');
-  if (value.setupPolicy !== 'standard-contract-v1') throw new Error('unsupported protected setup policy');
+  if (value.setupPolicy !== 'standard-contract-v2') throw new Error('unsupported protected setup policy');
   return { consumerScope: value.consumerScope, setupPolicy: value.setupPolicy, nodeExecutable: protectedAbsolutePath(value.nodeExecutable, 'Node executable') };
 }
 
@@ -158,10 +162,10 @@ export function parseCheckoutIntentInput(value: unknown): CheckoutIntentInput {
 
 function checkoutPin(value: unknown, capabilities: readonly ProtectedCapability[]): CheckoutPin {
   if (!object(value)) throw new Error('invalid protected checkout pin');
-  exactKeys(value, ['version', 'digest', 'generation'], 'checkout pin');
+  exactKeys(value, ['version', 'digest', 'generation', 'nodeExecutable'], 'checkout pin');
   const pin = capabilities.find(item => item.version === value.version && item.digest === value.digest);
   if (!pin) throw new Error('protected checkout pin has no matching capability');
-  return { version: pin.version, digest: pin.digest, generation: generation(value.generation) };
+  return { version: pin.version, digest: pin.digest, generation: generation(value.generation), nodeExecutable: protectedAbsolutePath(value.nodeExecutable, 'checkout Node executable') };
 }
 
 export function checkoutTransactionId(projectId: string, intent: Omit<CheckoutIntent, 'id' | 'completed'>): string {
@@ -174,8 +178,16 @@ export function checkoutReceiptHash(receipt: CheckoutReceipt | undefined): strin
   return receipt === undefined ? null : sha256(JSON.stringify(receipt));
 }
 
-function checkoutState(value: Record<string, unknown>, record: Pick<ProtectedRecord, 'projectId' | 'enabled' | 'revision' | 'worktrees' | 'capabilities' | 'scopes' | 'revokedAt'>): Pick<ProtectedRecord, 'checkoutReceipts' | 'checkoutIntent'> {
-  const { projectId, enabled, revision, worktrees, capabilities, scopes, revokedAt } = record;
+type CheckoutHistory = Pick<ProtectedRecord, 'revokedAt' | 'cleanupPending' | 'checkoutReceipts' | 'checkoutCleanup'>;
+
+export function checkoutWasRevoked(record: CheckoutHistory, root: string): boolean {
+  const cutoff = record.revokedAt;
+  return cutoff !== null && (record.cleanupPending.includes(root) || record.checkoutCleanup.some(item => item.root === root)
+    || record.checkoutReceipts.some(item => item.root === root && item.verifiedRevision <= cutoff));
+}
+
+function checkoutState(value: Record<string, unknown>, record: Pick<ProtectedRecord, 'projectId' | 'enabled' | 'revision' | 'worktrees' | 'capabilities' | 'scopes' | 'revokedAt' | 'cleanupPending'>): Pick<ProtectedRecord, 'checkoutReceipts' | 'checkoutIntent' | 'checkoutCleanup'> {
+  const { projectId, enabled, revision, worktrees, capabilities, scopes, revokedAt, cleanupPending } = record;
   if (!Array.isArray(value.checkoutReceipts) || value.checkoutReceipts.length > worktrees.length) throw new Error('invalid protected checkout receipts');
   const inventory = new Map(worktrees.map(tree => [tree.root, tree]));
   const receipts = new Map<string, CheckoutReceipt>();
@@ -187,6 +199,7 @@ function checkoutState(value: Record<string, unknown>, record: Pick<ProtectedRec
     const verifiedRevision = checkoutRevision(entry.verifiedRevision, revision);
     const cutoff = entry.revokedAt === null ? null : checkoutRevision(entry.revokedAt, verifiedRevision - 1);
     if (cutoff !== null && (revokedAt === null || cutoff > revokedAt)) throw new Error('invalid protected checkout receipt cutoff');
+    if (revokedAt !== null && cutoff !== revokedAt && verifiedRevision >= revokedAt) throw new Error('invalid protected checkout receipt chronology');
     receipts.set(root, { root, pin: checkoutPin(entry.pin, capabilities), scopeHash: hash(entry.scopeHash, 'checkout scope'),
       verifiedRevision, revokedAt: cutoff, transactionId: hash(entry.transactionId, 'checkout transaction'),
       ownedBlockHashes: blocks(entry.ownedBlockHashes), approval: checkoutApproval(entry.approval) });
@@ -195,22 +208,44 @@ function checkoutState(value: Record<string, unknown>, record: Pick<ProtectedRec
     if (tree.state !== 'active') continue;
     const receipt = receipts.get(tree.root);
     const scope = scopes.find(item => runtimeKey(item) === runtimeKey(tree));
-    if (!receipt || runtimeKey(receipt.pin) !== runtimeKey(tree) || receipt.revokedAt !== revokedAt || receipt.scopeHash !== scope?.scopeHash) {
+    if (!receipt || !scope || runtimeKey(receipt.pin) !== runtimeKey(tree) || receipt.pin.nodeExecutable !== scope.nodeExecutable
+      || receipt.revokedAt !== revokedAt || receipt.scopeHash !== scope.scopeHash) {
       throw new Error('active worktree has no matching verified checkout receipt');
     }
   }
+  if (!Array.isArray(value.checkoutCleanup) || value.checkoutCleanup.length > worktrees.length) throw new Error('invalid protected checkout cleanup evidence');
+  const cleanup = new Map<string, CheckoutCleanup>();
+  for (const entry of value.checkoutCleanup) {
+    if (!object(entry) || revokedAt === null) throw new Error('invalid protected checkout cleanup evidence');
+    exactKeys(entry, ['root', 'cutoff', 'transactionId', 'previousReceiptHash', 'pin', 'beforeHash', 'afterHash', 'ownedBlockHash'], 'checkout cleanup evidence');
+    const root = protectedAbsolutePath(entry.root, 'checkout cleanup root');
+    if (inventory.get(root)?.state !== 'pending' || cleanup.has(root)) throw new Error('invalid protected checkout cleanup root');
+    const cutoff = checkoutRevision(entry.cutoff, revokedAt);
+    const previous = receipts.get(root);
+    const previousReceiptHash = checkoutReceiptHash(previous);
+    if (entry.previousReceiptHash !== previousReceiptHash || (previous && previous.verifiedRevision >= cutoff)) {
+      throw new Error('protected checkout cleanup evidence does not match its prior receipt');
+    }
+    cleanup.set(root, {
+      root, cutoff, transactionId: hash(entry.transactionId, 'canceled checkout transaction'), previousReceiptHash,
+      pin: checkoutPin(entry.pin, capabilities), beforeHash: optionalHash(entry.beforeHash, 'checkout cleanup before'),
+      afterHash: hash(entry.afterHash, 'checkout cleanup after'), ownedBlockHash: hash(entry.ownedBlockHash, 'checkout cleanup block'),
+    });
+  }
   const checkoutReceipts = [...receipts.values()];
+  const checkoutCleanup = [...cleanup.values()];
   const raw = value.checkoutIntent;
-  if (raw === null) return { checkoutReceipts, checkoutIntent: null };
+  if (raw === null) return { checkoutReceipts, checkoutIntent: null, checkoutCleanup };
   if (!enabled || !object(raw)) throw new Error('invalid protected checkout intent');
   exactKeys(raw, ['root', 'pin', 'scopeHash', 'startedRevision', 'revokedAt', 'previousPin', 'previousReceiptHash', 'id', 'steps', 'completed', 'ownedBlockHashes', 'approval'], 'checkout intent');
   const root = protectedAbsolutePath(raw.root, 'checkout intent root');
   const pin = checkoutPin(raw.pin, capabilities);
   const tree = inventory.get(root);
   const scope = scopes.find(item => runtimeKey(item) === runtimeKey(pin));
-  if (!scope || tree?.state !== 'pending' || runtimeKey(tree) !== runtimeKey(pin) || raw.scopeHash !== scope.scopeHash) {
+  if (!scope || tree?.state !== 'pending' || runtimeKey(tree) !== runtimeKey(pin) || raw.scopeHash !== scope.scopeHash || pin.nodeExecutable !== scope.nodeExecutable) {
     throw new Error('protected checkout intent has no matching pending root, pin or scope');
   }
+  if (cleanup.has(root) && cleanupPending.includes(root)) throw new Error('protected checkout intent supersedes unresolved cleanup evidence');
   const previous = receipts.get(root);
   const previousPin = raw.previousPin === null ? null : checkoutPin(raw.previousPin, capabilities);
   const previousReceiptHash = checkoutReceiptHash(previous);
@@ -226,9 +261,12 @@ function checkoutState(value: Record<string, unknown>, record: Pick<ProtectedRec
   if (raw.completed !== completed || completed > steps.length) throw new Error('invalid protected checkout checkpoint');
   const unsigned = { root, pin, scopeHash: scope.scopeHash, startedRevision, revokedAt, previousPin, previousReceiptHash,
     steps, ownedBlockHashes: blocks(raw.ownedBlockHashes), approval: checkoutApproval(raw.approval) };
+  if (unsigned.approval === null && checkoutWasRevoked({ revokedAt, cleanupPending, checkoutReceipts, checkoutCleanup }, root)) {
+    throw new Error('protected checkout restoration requires fresh consent');
+  }
   const id = checkoutTransactionId(projectId, unsigned);
   if (raw.id !== id) throw new Error('invalid protected checkout transaction identity');
-  return { checkoutReceipts, checkoutIntent: { ...unsigned, id, completed } };
+  return { checkoutReceipts, checkoutIntent: { ...unsigned, id, completed }, checkoutCleanup };
 }
 
 export function scopeHashFor(binding: ProjectBinding, capability: ProtectedCapability, scope: Scope): string {
@@ -254,7 +292,7 @@ export function scopeHashFor(binding: ProjectBinding, capability: ProtectedCapab
 
 export function parseProtectedRecord(value: unknown): ProtectedRecord {
   if (!object(value)) throw new Error('invalid protected record');
-  exactKeys(value, ['schemaVersion', 'projectId', 'revision', 'enabled', 'mainRoot', 'gitCommonDir', 'gitCommonIdentity', 'gitExecutable', 'capabilities', 'worktrees', 'scopes', 'cleanupPending', 'revokedAt', 'checkoutReceipts', 'checkoutIntent'], 'record');
+  exactKeys(value, ['schemaVersion', 'projectId', 'revision', 'enabled', 'mainRoot', 'gitCommonDir', 'gitCommonIdentity', 'gitExecutable', 'capabilities', 'worktrees', 'scopes', 'cleanupPending', 'revokedAt', 'checkoutReceipts', 'checkoutIntent', 'checkoutCleanup'], 'record');
   if (value.schemaVersion !== 2) throw new Error('invalid protected schema version');
   const registration = { ...parseRegistrationFields(value, true), gitCommonIdentity: parseGitCommonIdentity(value.gitCommonIdentity) };
   if (registration.projectId !== projectIdFor(registration)) throw new Error('invalid protected project identity');

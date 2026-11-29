@@ -1,11 +1,17 @@
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { afterEach, describe, expect, test, vi } from 'vitest';
-import type { CheckoutIntentInput, ProjectBinding, Scope } from '../runtime/project-record.js';
+import { fileURLToPath } from 'node:url';
+import { afterEach, beforeAll, describe, expect, test, vi } from 'vitest';
+import type { CheckoutIntentInput, ProjectBinding, ProtectedRecord, Scope } from '../runtime/project-record.js';
 import { projectRegistrationPath, withProjectWriter, type ProjectWriter } from '../runtime/project-writer.js';
 import { applyCheckoutJournal, verifyAndActivateCheckoutJournal, type CheckoutEdit } from './checkout-journal.js';
+import { planCodexConfig, planCodexConfigRestoration } from './codex-config.js';
+import type { CheckoutChildRequest } from './fixtures/checkout-journal-child.js';
 
 const faults = vi.hoisted(() => ({
   afterStage: undefined as undefined | ((path: string) => void),
@@ -19,17 +25,23 @@ vi.mock('node:fs', async importOriginal => {
   return { ...fs,
     openSync: (...args: Parameters<typeof fs.openSync>) => {
       const fd = fs.openSync(...args);
-      if (String(args[0]).includes('.detent-checkout-')) opened.set(fd, String(args[0]));
+      const path = String(args[0]);
+      if (path.includes('.detent-checkout-') || /registration\.[^.]+\.tmp$/.test(path)) opened.set(fd, path);
       return fd;
     },
     closeSync: (fd: number) => {
       fs.closeSync(fd);
       const path = opened.get(fd);
       opened.delete(fd);
-      if (path && faults.afterStage) {
+      if (path?.includes('.detent-checkout-') && faults.afterStage) {
         const action = faults.afterStage;
         faults.afterStage = undefined;
         action(path);
+      }
+      if (path && /registration\.[^.]+\.tmp$/.test(path) && faults.afterRegistrationStage) {
+        const action = faults.afterRegistrationStage;
+        faults.afterRegistrationStage = undefined;
+        action();
       }
     },
     readFileSync: (...args: Parameters<typeof fs.readFileSync>) => {
@@ -41,14 +53,6 @@ vi.mock('node:fs', async importOriginal => {
         action(path);
       }
       return bytes;
-    },
-    writeFileSync: (...args: Parameters<typeof fs.writeFileSync>) => {
-      fs.writeFileSync(...args);
-      if (/registration\.[^.]+\.tmp$/.test(String(args[0])) && faults.afterRegistrationStage) {
-        const action = faults.afterRegistrationStage;
-        faults.afterRegistrationStage = undefined;
-        action();
-      }
     },
     renameSync: (...args: Parameters<typeof fs.renameSync>) => {
       fs.renameSync(...args);
@@ -73,6 +77,11 @@ const tomlAfter = tomlBefore + '\n# managed TOML fixture\n';
 const generation = '00000000-0000-4000-8000-000000000001';
 const nextGeneration = '00000000-0000-4000-8000-000000000002';
 const consent = { source: 'interactive-user', operatorAssumption: ':workspace' } as const;
+// Windows TerminateProcess (used by Node's SIGKILL) reports an exit code,
+// while POSIX reports the signal. Keep the exact outcomes visible.
+const killedChild = process.platform === 'win32'
+  ? { status: 1, signal: null, stdout: '', stderr: '' }
+  : { status: null, signal: 'SIGKILL', stdout: '', stderr: '' };
 
 function fixture() {
   const base = realpathSync.native(mkdtempSync(join(tmpdir(), 'detent-checkout-journal-')));
@@ -87,7 +96,7 @@ function fixture() {
   const { dev, ino } = lstatSync(gitCommonDir, { bigint: true });
   const binding: ProjectBinding = { mainRoot: root, gitCommonDir, gitCommonIdentity: { dev: String(dev), ino: String(ino) }, gitExecutable };
   const capability = { version: '1.2.3', digest: 'a'.repeat(64), reviewers: [{ provider: 'anthropic' as const, id: 'claude' as const, executable: reviewer, model: 'claude-haiku-5-5' as const }] };
-  const scope: Scope = { consumerScope: 'codex-local-project', setupPolicy: 'standard-contract-v1', nodeExecutable };
+  const scope: Scope = { consumerScope: 'codex-local-project', setupPolicy: 'standard-contract-v2', nodeExecutable };
   const ignore = join(root, gitignore);
   const config = join(root, codexConfig);
   writeFileSync(ignore, ignoreBefore); writeFileSync(config, tomlBefore);
@@ -118,6 +127,23 @@ function run<T>(f: Fixture, action: (writer: ProjectWriter) => T | Promise<T>) {
 }
 
 const file = (path: string) => readFileSync(path, 'utf8');
+
+async function installFirst(f: Fixture) {
+  await expect(run(f, async w => {
+    prepare(w, f);
+    applyCheckoutJournal(w, 1, f.root, f.edits);
+    return verifyAndActivateCheckoutJournal(w, 3, f.root, f.edits, async () => true);
+  })).resolves.toMatchObject({ status: 'ok', value: { revision: 4 } });
+}
+
+async function applyUntilRename(f: Fixture, expected: number, edits: readonly CheckoutEdit[]) {
+  faults.afterRename = () => { throw new Error('interrupted before TOML checkpoint'); };
+  await expect(run(f, w => applyCheckoutJournal(w, expected, f.root, edits))).rejects.toThrow('interrupted before TOML checkpoint');
+}
+
+async function applyUntilCheckpoint(f: Fixture, expected: number, edits: readonly CheckoutEdit[]) {
+  await expect(run(f, w => applyCheckoutJournal(w, expected, f.root, edits))).resolves.toMatchObject({ status: 'ok', value: { revision: expected + 1 } });
+}
 
 describe('checkout journal', () => {
   test('publishes pending intent before checkout writes and resumes old bytes under a later lease', async () => {
@@ -252,6 +278,51 @@ describe('checkout journal', () => {
     expect(JSON.parse(file(f.path))).toMatchObject({ revision: 1, worktrees: [{ state: 'pending' }], checkoutIntent: { completed: 0 } });
   });
 
+  test('leaves TOML unchanged when an earlier checkpointed ignore file changes during its stage', async () => {
+    const f = fixture();
+    await installFirst(f);
+    const previous = JSON.parse(file(f.path)).checkoutReceipts;
+    const foreign = '# independent ignore edit\r\n';
+    const edits = [
+      { ...f.edits[0]!, beforeHash: hash(ignoreAfter) },
+      { ...f.edits[1]!, beforeHash: hash(tomlAfter), after: Buffer.from(tomlAfter + '# proposed config') },
+    ];
+    await expect(run(f, w => {
+      prepare(w, f, 4, edits, nextGeneration);
+      faults.afterStage = () => writeFileSync(f.ignore, foreign);
+      return applyCheckoutJournal(w, 5, f.root, edits);
+    })).rejects.toThrow(/checkout bytes or identity changed: .gitignore/i);
+    expect(file(f.ignore)).toBe(foreign);
+    expect(file(f.config)).toBe(tomlAfter);
+    expect(JSON.parse(file(f.path))).toMatchObject({ revision: 6, checkoutReceipts: previous, checkoutIntent: { completed: 1 } });
+  });
+
+  test('keeps an earlier destination unchanged when a later file changes during staging', async () => {
+    const f = fixture();
+    const foreign = '# independent config edit\r\n';
+    await expect(run(f, w => {
+      prepare(w, f);
+      faults.afterStage = () => writeFileSync(f.config, foreign);
+      return applyCheckoutJournal(w, 1, f.root, f.edits);
+    })).rejects.toThrow(/checkout bytes or identity changed: .codex\/config.toml/i);
+    expect(file(f.ignore)).toBe(ignoreBefore);
+    expect(file(f.config)).toBe(foreign);
+    expect(JSON.parse(file(f.path))).toMatchObject({ revision: 1, checkoutIntent: { completed: 0 } });
+  });
+
+  test('does not publish a checkpoint after another edit changes during registration staging', async () => {
+    const f = fixture();
+    const foreign = '# independent config edit during checkpoint\r\n';
+    await expect(run(f, w => {
+      prepare(w, f);
+      faults.afterRegistrationStage = () => writeFileSync(f.config, foreign);
+      return applyCheckoutJournal(w, 1, f.root, f.edits);
+    })).rejects.toThrow(/checkout bytes or identity changed: .codex\/config.toml/i);
+    expect(file(f.ignore)).toBe(ignoreAfter);
+    expect(file(f.config)).toBe(foreign);
+    expect(JSON.parse(file(f.path))).toMatchObject({ revision: 1, checkoutReceipts: [], checkoutIntent: { completed: 0 } });
+  });
+
   test('refuses physical ancestor replacement with the same path and destination bytes', async () => {
     const f = fixture();
     const configOnly = f.edits.slice(1);
@@ -381,6 +452,109 @@ describe('checkout journal', () => {
       worktrees: [{ state: 'pending' }], checkoutReceipts: [], checkoutIntent: null });
   });
 
+  test.each([
+    ['rename before checkpoint', applyUntilRename, 1, 2],
+    ['checkpoint before activation', applyUntilCheckpoint, 2, 3],
+  ] as const)('archives first-install ownership at revoke after %s', async (_description, apply, revokedFrom, cutoff) => {
+    const f = fixture();
+    const edits = f.edits.slice(1);
+    const pending = await run(f, w => prepare(w, f, null, edits));
+    expect(pending.status).toBe('ok');
+    const started = JSON.parse(file(f.path)).checkoutIntent;
+    await apply(f, 1, edits);
+    await expect(run(f, w => w.revoke(revokedFrom))).resolves.toMatchObject({ value: {
+      revision: cutoff, revokedAt: cutoff, cleanupPending: [f.root], checkoutReceipts: [], checkoutIntent: null,
+      checkoutCleanup: [{ root: f.root, cutoff, transactionId: started.id, previousReceiptHash: null,
+        beforeHash: hash(tomlBefore), afterHash: hash(tomlAfter), ownedBlockHash: hash('# managed TOML fixture\n'),
+        pin: { version: '1.2.3', digest: 'a'.repeat(64), generation, nodeExecutable: f.scope.nodeExecutable } }],
+    } });
+    expect(file(f.config)).toBe(tomlAfter);
+  });
+
+  test.each([
+    ['rename before checkpoint', applyUntilRename, 5, 6],
+    ['checkpoint before activation', applyUntilCheckpoint, 6, 7],
+  ] as const)('archives changed-pin ownership at revoke after %s', async (_description, apply, revokedFrom, cutoff) => {
+    const f = fixture();
+    await installFirst(f);
+    const previous = JSON.parse(file(f.path)).checkoutReceipts;
+    const newBlock = '# managed TOML at new pin\n';
+    const proposed = tomlBefore + '\n' + newBlock;
+    const edits = [{ ...f.edits[1]!, beforeHash: hash(tomlAfter), after: Buffer.from(proposed) }];
+    const changed = { ...f.capability, version: '2.0.0', digest: 'b'.repeat(64) };
+    const intent = request(edits, nextGeneration);
+    intent.ownedBlockHashes.codexConfig = hash(newBlock);
+    await run(f, w => w.prepare(4, f.root, changed, f.scope, consent, intent));
+    const started = JSON.parse(file(f.path)).checkoutIntent;
+    await apply(f, 5, edits);
+    await expect(run(f, w => w.revoke(revokedFrom))).resolves.toMatchObject({ value: {
+      revision: cutoff, revokedAt: cutoff, cleanupPending: [f.root], checkoutReceipts: previous, checkoutIntent: null,
+      checkoutCleanup: [{ root: f.root, cutoff, transactionId: started.id, previousReceiptHash: hash(JSON.stringify(previous[0])),
+        beforeHash: hash(tomlAfter), afterHash: hash(proposed), ownedBlockHash: hash(newBlock),
+        pin: { version: '2.0.0', digest: 'b'.repeat(64), generation: nextGeneration, nodeExecutable: f.scope.nodeExecutable } }],
+    } });
+    expect(file(f.config)).toBe(proposed);
+  });
+
+  test('reconstructs a fully removed block using the verified Node path retained across revoke and reselection', async () => {
+    const f = fixture();
+    const entrypoint = (version: string, digest: string, selectedGeneration: string) => join(f.dataRoot, 'packages', version, digest, selectedGeneration, 'dist', 'cli.js');
+    const oldPin = { node: f.scope.nodeExecutable, entrypoint: entrypoint('1.2.3', 'a'.repeat(64), generation), registration: f.path };
+    const desired = planCodexConfig({ mode: 'setup', current: Buffer.from(tomlBefore), pin: oldPin, ownedBlockHash: null, namespace: 'absent', tracked: false, history: null });
+    expect(desired.kind).toBe('change');
+    const { after, ownedBlockHash } = desired as { after: Buffer; ownedBlockHash: string };
+    const edits = [{ ...f.edits[1]!, after }];
+    const planned = request(edits);
+    planned.ownedBlockHashes.codexConfig = ownedBlockHash;
+    await run(f, async w => {
+      w.prepare(null, f.root, f.capability, f.scope, consent, planned);
+      applyCheckoutJournal(w, 1, f.root, edits);
+      await verifyAndActivateCheckoutJournal(w, 2, f.root, edits, async () => true);
+      w.revoke(3);
+    });
+    writeFileSync(f.config, tomlBefore);
+    const newSelection = { ...f.scope, nodeExecutable: join(f.base, 'another-owned-inert-node.exe') };
+    writeFileSync(newSelection.nodeExecutable, 'inert new selection');
+    await run(f, w => w.prepare(4, join(f.base, 'other-checkout'), f.capability, newSelection, consent));
+    const protectedRecord = JSON.parse(file(f.path)) as ProtectedRecord;
+    const prior = protectedRecord.checkoutReceipts[0]!;
+    expect(protectedRecord.scopes[0]?.nodeExecutable).toBe(newSelection.nodeExecutable);
+    expect(prior.pin.nodeExecutable).toBe(oldPin.node);
+    expect(prior.ownedBlockHashes.codexConfig).toBe(ownedBlockHash);
+    const historicalPin = { node: prior.pin.nodeExecutable, entrypoint: entrypoint(prior.pin.version, prior.pin.digest, prior.pin.generation), registration: f.path };
+    expect(planCodexConfigRestoration({ current: readFileSync(f.config), previous: { ownedBlockHash: prior.ownedBlockHashes.codexConfig, pin: historicalPin }, namespace: 'absent', tracked: false })).toEqual(desired);
+    expect(file(f.config)).toBe(tomlBefore);
+  });
+
+  test('retains a first-install restoration requirement after its canceled write is cleaned', async () => {
+    const f = fixture();
+    const edits = f.edits.slice(1);
+    await run(f, w => {
+      prepare(w, f, null, edits);
+      applyCheckoutJournal(w, 1, f.root, edits);
+      w.revoke(2);
+    });
+    writeFileSync(f.config, tomlBefore);
+    await run(f, async w => {
+      const cleaned = w.cleaned(3, f.root);
+      expect(cleaned).toMatchObject({ revision: 4, revokedAt: 3, cleanupPending: [], checkoutReceipts: [], checkoutCleanup: [{ root: f.root, cutoff: 3 }] });
+    });
+    // Reopen the published tombstone: removing cleanupPending must not turn a
+    // never-verified historical checkout into a new eligible worktree.
+    await run(f, async w => {
+      expect(w.read()).toMatchObject({ revision: 4, cleanupPending: [], checkoutReceipts: [], checkoutCleanup: [{ root: f.root, cutoff: 3 }] });
+      const renewed = w.prepare(4, join(f.base, 'other-checkout'), f.capability, f.scope, consent);
+      expect(renewed.revision).toBe(5);
+      expect(() => w.prepare(5, f.root, f.capability, f.scope, undefined, request(edits))).toThrow(/checkout restoration requires fresh consent/i);
+      expect(w.read()).toEqual(renewed);
+      prepare(w, f, 5, edits);
+      applyCheckoutJournal(w, 6, f.root, edits);
+      const restored = await verifyAndActivateCheckoutJournal(w, 7, f.root, edits, async () => true);
+      expect(restored).toMatchObject({ revision: 8, checkoutCleanup: [], checkoutReceipts: [{ root: f.root, revokedAt: 3, approval: consent }] });
+    });
+    expect(file(f.config)).toBe(tomlAfter);
+  });
+
   test('serializes competing revoke, refuses a competing prepare, and rejects replay across cutoff', async () => {
     const f = fixture();
     await run(f, async w => {
@@ -414,4 +588,103 @@ describe('checkout journal', () => {
     expect(file(f.ignore)).toBe(ignoreAfter);
     expect(file(f.config)).toBe(tomlAfter);
   }, 10_000);
+});
+
+describe('abrupt process interruption and independent reopen', () => {
+  let child: string;
+  beforeAll(() => {
+    const output = mkdtempSync(join(tmpdir(), 'detent-checkout-child-build-'));
+    const require = createRequire(import.meta.url);
+    const compiler = join(dirname(require.resolve('typescript/package.json')), 'bin', 'tsc');
+    execFileSync(process.execPath, [compiler, '--ignoreConfig', '--target', 'es2023', '--module', 'nodenext',
+      '--strict', '--noUncheckedIndexedAccess', '--skipLibCheck', '--verbatimModuleSyntax', '--types', 'node',
+      '--rootDir', fileURLToPath(new URL('../', import.meta.url)), '--outDir', output,
+      fileURLToPath(new URL('./fixtures/checkout-journal-child.ts', import.meta.url))], { windowsHide: true, timeout: 15_000 });
+    writeFileSync(join(output, 'package.json'), '{"type":"module"}');
+    child = join(output, 'install', 'fixtures', 'checkout-journal-child.js');
+  }, 20_000);
+
+  function requestPath(f: Fixture): string {
+    const edit = f.edits[1]!;
+    const { dataRoot, root, binding, capability, scope } = f;
+    const payload: CheckoutChildRequest = { dataRoot, root, binding, capability, scope, consent, intent: request([edit]),
+      edit: { ...edit, after: edit.after!.toString('base64') } };
+    const path = join(f.base, 'owned-child-request.json');
+    writeFileSync(path, JSON.stringify(payload));
+    return path;
+  }
+
+  function execute(path: string, mode: string) {
+    return spawnSync(process.execPath, [child, path, mode], { encoding: 'utf8', windowsHide: true, timeout: 10_000 });
+  }
+
+  test.each([
+    ['intent', tomlBefore, 1, 0, 0, true],
+    ['stage', tomlBefore, 1, 0, 1, true],
+    ['rename', tomlAfter, 1, 0, 0, false],
+    ['activation', tomlAfter, 2, 1, 0, false],
+  ] as const)('reopens exact bytes after the writer is abruptly killed at %s', (mode, expectedToml, revision, completed, stageCount, replaced) => {
+    const f = fixture();
+    const path = requestPath(f);
+    expect(execute(path, mode)).toMatchObject(killedChild);
+    const pending = JSON.parse(file(f.path));
+    const interruptedOwner = JSON.parse(file(f.owner));
+    expect(interruptedOwner.state).toBe('held');
+    expect(pending).toMatchObject({ revision, worktrees: [{ state: 'pending' }], checkoutReceipts: [], checkoutIntent: { completed } });
+    expect(file(f.config)).toBe(expectedToml);
+    expect(file(f.ignore)).toBe(ignoreBefore);
+    const beforeInode = lstatSync(f.config, { bigint: true }).ino;
+    const stages = readdirSync(dirname(f.config)).filter(name => name.startsWith('.detent-checkout-'));
+    expect(stages.length).toBe(stageCount);
+
+    const recovered = execute(path, 'recover');
+    expect(recovered).toMatchObject({ status: 0, signal: null, stderr: '' });
+    expect(JSON.parse(recovered.stdout)).toEqual({ status: 'ok', value: { reopened: revision, active: 3, transactionId: pending.checkoutIntent.id } });
+    expect(file(f.config)).toBe(tomlAfter);
+    expect(file(f.ignore)).toBe(ignoreBefore);
+    expect(lstatSync(f.config, { bigint: true }).ino !== beforeInode).toBe(replaced);
+    expect(readdirSync(dirname(f.config)).filter(name => name.startsWith('.detent-checkout-'))).toEqual(stages);
+    expect(JSON.parse(file(f.owner))).toEqual({ ...interruptedOwner, state: 'abandoned' });
+    expect(JSON.parse(file(f.path))).toMatchObject({ revision: 3, worktrees: [{ state: 'active' }], checkoutIntent: null,
+      checkoutReceipts: [{ verifiedRevision: 3, transactionId: pending.checkoutIntent.id }] });
+  }, 15_000);
+
+  test('reopen refuses a third byte image after the first process dies', () => {
+    const f = fixture();
+    const path = requestPath(f);
+    expect(execute(path, 'rename')).toMatchObject(killedChild);
+    const pending = file(f.path);
+    const third = tomlAfter + '# independent comment after process exit\r\n';
+    writeFileSync(f.config, third);
+    const recovered = execute(path, 'recover');
+    expect(recovered).toMatchObject({ status: 1, signal: null, stdout: '' });
+    expect(recovered.stderr).toMatch(/unexpected checkout bytes: .codex\/config.toml/i);
+    expect(file(f.path)).toBe(pending);
+    expect(file(f.config)).toBe(third);
+    expect(file(f.ignore)).toBe(ignoreBefore);
+  }, 15_000);
+
+  test('a cooperating revoke process is busy while the install process owns its writer', async () => {
+    const f = fixture();
+    const path = requestPath(f);
+    const holder = spawn(process.execPath, [child, path, 'hold'], { windowsHide: true, stdio: ['ignore', 'pipe', 'inherit'] });
+    const exit = once(holder, 'exit');
+    try {
+      const [ready] = await once(holder.stdout, 'data', { signal: AbortSignal.timeout(5000) });
+      expect(String(ready)).toBe('holding checkout writer\n');
+      const pending = file(f.path);
+      const busy = execute(path, 'revoke');
+      expect(busy).toMatchObject({ status: 0, signal: null, stderr: '' });
+      expect(JSON.parse(busy.stdout)).toEqual({ status: 'busy' });
+      expect(file(f.path)).toBe(pending);
+      expect(file(f.config)).toBe(tomlBefore);
+    } finally {
+      holder.kill('SIGKILL');
+      await exit;
+    }
+    const revoked = execute(path, 'revoke');
+    expect(revoked).toMatchObject({ status: 0, signal: null, stderr: '' });
+    expect(JSON.parse(revoked.stdout)).toEqual({ status: 'ok', value: { revokedAt: 2 } });
+    expect(file(f.config)).toBe(tomlBefore);
+  }, 20_000);
 });

@@ -8,6 +8,10 @@ export type ConfigPlan =
   | ConfigFailure;
 type Input = {
   mode: 'setup' | 'revoke'; current: Buffer | null; pin: ServerPin; ownedBlockHash: string | null;
+  /** Protected history, or null for a new checkout. A null verified revision
+   * means archived canceled ownership, which requires a recorded cutoff and
+   * is not a verified receipt or authority to restore a block. */
+  history: { verifiedRevision: number | null; revokedAt: number | null } | null;
   /** Trusted internal native proof for this exact project layer and previous file, never a CLI/proposal assertion. */
   namespace: 'absent' | 'detent' | 'unknown'; tracked: boolean;
 };
@@ -260,6 +264,14 @@ export function planCodexConfig(input: Input): ConfigPlan {
   if (input.tracked) return failure('project Codex config is tracked', 'conflict');
   if (!Object.values(input.pin).every(validPath)) return failure('pin paths must be absolute, unambiguous file paths');
   if (input.namespace === 'unknown') return failure('project namespace has no verified native proof');
+  const { history } = input;
+  if (history?.verifiedRevision === null && history.revokedAt === null) {
+    return failure('checkout history has no verified receipt or revocation cutoff');
+  }
+  if (input.mode === 'setup' && history && history.revokedAt !== null
+    && (history.verifiedRevision === null || history.verifiedRevision <= history.revokedAt)) {
+    return failure('checkout restoration requires fresh consent after revocation');
+  }
   const inspected = inspectConfig(input.current);
   if ('kind' in inspected) return inspected;
   const { text, parsed, block } = inspected;

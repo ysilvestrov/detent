@@ -1,9 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ProtectedCapability, RuntimeIdentity } from '../mcp/registration.js';
-import { sha256 } from './contract.js';
-import { checkoutReceiptHash, checkoutTransactionId, parseCheckoutIntentInput, parseConsentReceipt, parseProtectedRecord, projectIdFor, scopeHashFor, type CheckoutIntentInput, type CheckoutReceipt, type ConsentReceipt, type ProjectBinding, type ProtectedRecord, type Scope } from './project-record.js';
+import { checkoutReceiptHash, checkoutTransactionId, checkoutWasRevoked, parseCheckoutIntentInput, parseConsentReceipt, parseProtectedRecord, projectIdFor, scopeHashFor, type CheckoutIntentInput, type CheckoutReceipt, type ConsentReceipt, type ProjectBinding, type ProtectedRecord, type Scope } from './project-record.js';
 import { protectedPath, withProtectedLock, type Locked, type WriterLease } from './protected-lock.js';
 
 export interface ProjectWriter {
@@ -24,15 +23,30 @@ const missing = (error: unknown): boolean => (error as NodeJS.ErrnoException).co
 const samePin = (left: RuntimeIdentity, right: RuntimeIdentity): boolean => left.version === right.version && left.digest === right.digest;
 const copy = <T>(value: T): T => structuredClone(value);
 const conflict = (reason: string): never => { throw new Error(`project writer conflict: ${reason}`); };
+type Identity = { dev: bigint; ino: bigint };
+const sameIdentity = (a: Identity | null, b: Identity | null): boolean => a === null || b === null ? a === b : a.dev === b.dev && a.ino === b.ino;
 
-function directory(dataRoot: string, relative: string): void {
+function createDirectory(dataRoot: string, relative: string): void {
   const parts = relative.split('/');
   for (let index = 1; index <= parts.length; index++) {
     const prefix = parts.slice(0, index).join('/');
     try { mkdirSync(protectedPath(dataRoot, prefix)); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      if (index === parts.length) conflict('registration parent appeared before publication');
+    }
     if (!lstatSync(protectedPath(dataRoot, prefix)).isDirectory()) throw new Error('unsafe protected directory type');
   }
+}
+
+function identityAt(dataRoot: string, relative: string, kind: 'directory' | 'file'): Identity | null {
+  try {
+    const stat = lstatSync(protectedPath(dataRoot, relative), { bigint: true });
+    if (stat.dev < 0n || stat.ino <= 0n || (kind === 'directory' ? !stat.isDirectory() : !stat.isFile() || stat.nlink !== 1n)) {
+      return conflict(`unsafe protected ${kind} identity`);
+    }
+    return stat;
+  } catch (error) { if (missing(error)) return null; throw error; }
 }
 
 function bytesAt(dataRoot: string, relative: string): Buffer | null {
@@ -67,15 +81,21 @@ function writerFor(dataRoot: string, binding: ProjectBinding, lease: WriterLease
   const projectId = projectIdFor(binding);
   const parent = `projects/${projectId}`;
   const relative = `${parent}/registration.json`;
+  let parentIdentity = identityAt(dataRoot, parent, 'directory');
   let baseline = bytesAt(dataRoot, relative);
   let snapshot = baseline === null ? null : decode(baseline);
   if (snapshot !== null && (snapshot.projectId !== projectId
     || snapshot.mainRoot !== binding.mainRoot || snapshot.gitCommonDir !== binding.gitCommonDir)) conflict('binding identity');
 
+  function assertParent(): void {
+    if (!sameIdentity(parentIdentity, identityAt(dataRoot, parent, 'directory'))) conflict('registration parent identity changed');
+  }
+  assertParent();
   function unchanged(): void {
     lease.assertOwned();
     const current = bytesAt(dataRoot, relative);
     if (baseline === null ? current !== null : current === null || !baseline.equals(current)) conflict('registration bytes changed');
+    assertParent();
   }
   function expectedRevision(expected: number | null): void {
     unchanged();
@@ -100,36 +120,48 @@ function writerFor(dataRoot: string, binding: ProjectBinding, lease: WriterLease
     }
     const validated = parseProtectedRecord({ ...proposal, revision: nextRevision(snapshot) });
     const bytes = Buffer.from(JSON.stringify(validated));
-    directory(dataRoot, parent);
+    if (parentIdentity === null) {
+      createDirectory(dataRoot, parent);
+      parentIdentity = identityAt(dataRoot, parent, 'directory');
+      if (parentIdentity === null) conflict('registration parent was removed');
+    }
     assertCheckoutCurrent?.();
     expectedRevision(expected);
     const temporary = `${parent}/registration.${randomUUID()}.tmp`;
-    lease.assertOwned();
-    writeFileSync(protectedPath(dataRoot, temporary), bytes, { flag: 'wx' });
-    try {
+    let owned: Identity | null = null;
+    function assertStaged(): void {
+      assertParent();
+      if (owned === null || !sameIdentity(owned, identityAt(dataRoot, temporary, 'file'))) conflict('temporary identity changed');
       const staged = bytesAt(dataRoot, temporary);
-      if (staged === null || sha256(staged) !== sha256(bytes)) conflict('temporary bytes changed');
-      const fd = openSync(protectedPath(dataRoot, temporary), 'r+');
-      try { fsyncSync(fd); } finally { closeSync(fd); }
+      if (staged === null || !staged.equals(bytes)) conflict('temporary bytes changed');
+      if (!sameIdentity(owned, identityAt(dataRoot, temporary, 'file'))) conflict('temporary identity changed');
+      assertParent();
+    }
+    try {
+      const fd = openSync(protectedPath(dataRoot, temporary), 'wx', 0o600);
+      try {
+        owned = fstatSync(fd, { bigint: true });
+        writeFileSync(fd, bytes);
+        fsyncSync(fd);
+      } finally { closeSync(fd); }
+      assertStaged();
       // Recheck every path, previous bytes and lease after staging, immediately
-      // before the atomic replacement. Never restore an older grant on failure.
+      // before replacement. This is not a compare-and-swap against external
+      // writers or a storage-crash ordering barrier.
       const source = protectedPath(dataRoot, temporary);
       const destination = protectedPath(dataRoot, relative);
       assertCheckoutCurrent?.();
       expectedRevision(expected);
-      const finalStaged = bytesAt(dataRoot, temporary);
-      if (finalStaged === null || sha256(finalStaged) !== sha256(bytes)) conflict('temporary bytes changed');
+      assertStaged();
       lease.assertOwned();
       renameSync(source, destination);
       baseline = bytes;
       snapshot = validated;
       return copy(validated);
     } finally {
-      // An uncommitted file is removable only while it still has our exact bytes.
-      // Foreign replacements and unsafe paths are retained for verified repair.
       try {
-        const remaining = bytesAt(dataRoot, temporary);
-        if (remaining !== null && sha256(remaining) === sha256(bytes)) unlinkSync(protectedPath(dataRoot, temporary));
+        assertStaged();
+        unlinkSync(protectedPath(dataRoot, temporary));
       } catch { /* Do not mask publication failure or roll a committed record back. */ }
     }
   }
@@ -148,7 +180,7 @@ function writerFor(dataRoot: string, binding: ProjectBinding, lease: WriterLease
         next = {
           mainRoot: binding.mainRoot, gitCommonDir: binding.gitCommonDir, gitCommonIdentity: binding.gitCommonIdentity,
           gitExecutable: binding.gitExecutable, schemaVersion: 2, projectId, revision: 1, enabled: true,
-          capabilities: [], worktrees: [], scopes: [], cleanupPending: [], revokedAt: null, checkoutReceipts: [], checkoutIntent: null,
+          capabilities: [], worktrees: [], scopes: [], cleanupPending: [], revokedAt: null, checkoutReceipts: [], checkoutIntent: null, checkoutCleanup: [],
         };
       } else {
         next = existing();
@@ -173,6 +205,10 @@ function writerFor(dataRoot: string, binding: ProjectBinding, lease: WriterLease
         }
         expectedRevision(expected);
         return next;
+      }
+      if (receipt === undefined && checkoutWasRevoked(next, root)) conflict('checkout restoration requires fresh consent after revocation');
+      if (proposed && next.cleanupPending.includes(root) && next.checkoutCleanup.some(item => item.root === root)) {
+        conflict('interrupted checkout cleanup requires verification before a new intent');
       }
       const previousScope = next.scopes.find(item => samePin(item, capability));
       const reusable = next.enabled && previousScope?.scopeHash === scopeHash;
@@ -199,7 +235,7 @@ function writerFor(dataRoot: string, binding: ProjectBinding, lease: WriterLease
       if (proposed) {
         const previous = next.checkoutReceipts.find(item => item.root === root);
         const intent = {
-          root, pin: { version: capability.version, digest: capability.digest, generation: proposed.generation }, scopeHash,
+          root, pin: { version: capability.version, digest: capability.digest, generation: proposed.generation, nodeExecutable: scope.nodeExecutable }, scopeHash,
           startedRevision: nextRevision(snapshot), revokedAt: next.revokedAt,
           previousPin: previous?.pin ?? null, previousReceiptHash: checkoutReceiptHash(previous),
           steps: proposed.steps, ownedBlockHashes: proposed.ownedBlockHashes, approval: receipt ?? null,
@@ -241,6 +277,7 @@ function writerFor(dataRoot: string, binding: ProjectBinding, lease: WriterLease
       next.checkoutReceipts = next.checkoutReceipts.filter(item => item.root !== root);
       next.checkoutReceipts.push(receipt);
       next.checkoutIntent = null;
+      next.checkoutCleanup = next.checkoutCleanup.filter(item => item.root !== root);
       tree.state = 'active';
       next.cleanupPending = next.cleanupPending.filter(path => path !== tree.root);
       return publish(expected, next, verified.assertCheckoutCurrent);
@@ -251,10 +288,19 @@ function writerFor(dataRoot: string, binding: ProjectBinding, lease: WriterLease
       if (!next.enabled) { expectedRevision(expected); return next; }
       next.enabled = false;
       next.scopes = [];
+      const intent = next.checkoutIntent;
+      const cutoff = nextRevision(snapshot);
+      if (intent) {
+        const native = intent.steps.at(-1);
+        if (native?.subject !== 'codexConfig' || native.afterHash === null) return conflict('checkout intent has no native ownership evidence');
+        next.checkoutCleanup = next.checkoutCleanup.filter(item => item.root !== intent.root);
+        next.checkoutCleanup.push({ root: intent.root, cutoff, transactionId: intent.id, previousReceiptHash: intent.previousReceiptHash,
+          pin: intent.pin, beforeHash: native.beforeHash, afterHash: native.afterHash, ownedBlockHash: intent.ownedBlockHashes.codexConfig });
+      }
       next.checkoutIntent = null;
       next.worktrees.forEach(tree => { tree.state = 'pending'; });
       next.cleanupPending = next.worktrees.map(tree => tree.root);
-      next.revokedAt = nextRevision(snapshot);
+      next.revokedAt = cutoff;
       // The cutoff belongs to the revision being published, so validate together.
       next.revision = next.revokedAt;
       return publish(expected, next);

@@ -79,20 +79,23 @@ function inspectAttempt(writer: ProjectWriter, expected: number, root: string, e
     return { key, path, after, parents, file };
   });
 
-  function assertEdit(edit: Edit, revision: number): void {
+  const allParents = [...ancestors.keys()];
+  function assertAll(revision: number): void {
     writer.assertCurrent(revision);
-    assertParents(edit.parents);
-    const observed = readFile(edit.path);
-    if (!sameIdentity(observed?.identity ?? null, edit.file?.identity ?? null)
-      || (observed !== null && !observed.bytes.equals(edit.file!.bytes))) conflict(`checkout bytes or identity changed: ${edit.key}`);
-    assertParents(edit.parents);
+    assertParents(allParents);
+    for (const edit of plan) {
+      const observed = readFile(edit.path);
+      if (!sameIdentity(observed?.identity ?? null, edit.file?.identity ?? null)
+        || (observed !== null && !observed.bytes.equals(edit.file!.bytes))) conflict(`checkout bytes or identity changed: ${edit.key}`);
+    }
+    assertParents(allParents);
     writer.assertCurrent(revision);
   }
 
   function write(edit: Edit, revision: number): void {
     const after = edit.after;
     if (after === null || edit.file?.bytes.equals(after)) return;
-    assertEdit(edit, revision);
+    assertAll(revision);
     for (const [index, parent] of edit.parents.entries()) {
       if (ancestors.get(parent) !== null) continue;
       writer.assertCurrent(revision);
@@ -104,7 +107,7 @@ function inspectAttempt(writer: ProjectWriter, expected: number, root: string, e
     }
 
     const temporary = join(dirname(edit.path), `.detent-checkout-${randomUUID()}.tmp`);
-    assertEdit(edit, revision);
+    assertAll(revision);
     let owned: Identity | undefined;
     try {
       const fd = openSync(temporary, 'wx', 0o600);
@@ -120,7 +123,7 @@ function inspectAttempt(writer: ProjectWriter, expected: number, root: string, e
       };
       assertParents(edit.parents);
       assertStaged();
-      assertEdit(edit, revision);
+      assertAll(revision);
       const staged = assertStaged();
       assertParents(edit.parents);
       writer.assertCurrent(revision);
@@ -135,13 +138,15 @@ function inspectAttempt(writer: ProjectWriter, expected: number, root: string, e
     }
   }
 
-  const assertAll = (revision: number): void => { for (const edit of plan) assertEdit(edit, revision); };
   assertAll(expected);
-  return { record, intent, plan, write, assertEdit, assertAll };
+  return { record, intent, plan, write, assertAll };
 }
 
 // Trusted setup or repair recomputes the edits from the pinned package,
 // checkout and prior state. The intent indexes hashes and keeps TOML last.
+// The project lease serializes cooperating Detent writers. These observations
+// support process recovery on a working filesystem, not conditional replacement
+// against external editors or storage-crash publication ordering.
 export function applyCheckoutJournal(writer: ProjectWriter, expected: number, root: string, edits: readonly CheckoutEdit[]): ProtectedRecord {
   const attempt = inspectAttempt(writer, expected, root, edits);
   let current = attempt.record;
@@ -149,7 +154,7 @@ export function applyCheckoutJournal(writer: ProjectWriter, expected: number, ro
     if (index < attempt.intent.completed) continue;
     const revision = current.revision;
     attempt.write(edit, revision);
-    current = writer.checkpoint(revision, root, index + 1, () => attempt.assertEdit(edit, revision));
+    current = writer.checkpoint(revision, root, index + 1, () => attempt.assertAll(revision));
   }
   attempt.assertAll(current.revision);
   return current;
