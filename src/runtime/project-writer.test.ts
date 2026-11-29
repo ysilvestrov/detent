@@ -22,6 +22,7 @@ const faults = vi.hoisted(() => ({
 }));
 vi.mock('node:fs', async importOriginal => {
   const fs = await importOriginal<typeof import('node:fs')>();
+  const stages = new Map<number, string>();
   return { ...fs,
     readFileSync: (...args: Parameters<typeof fs.readFileSync>) => {
       const bytes = fs.readFileSync(...args);
@@ -37,10 +38,17 @@ vi.mock('node:fs', async importOriginal => {
       }
       return bytes;
     },
-    writeFileSync: (...args: Parameters<typeof fs.writeFileSync>) => {
-      fs.writeFileSync(...args);
+    openSync: (...args: Parameters<typeof fs.openSync>) => {
+      const fd = fs.openSync(...args);
       const path = String(args[0]);
-      if (/registration\.[^.]+\.tmp$/.test(path) && faults.afterTemporary) {
+      if (/registration\.[^.]+\.tmp$/.test(path)) stages.set(fd, path);
+      return fd;
+    },
+    closeSync: (fd: number) => {
+      fs.closeSync(fd);
+      const path = stages.get(fd);
+      stages.delete(fd);
+      if (path && faults.afterTemporary) {
         const action = faults.afterTemporary;
         faults.afterTemporary = undefined;
         action(path);
@@ -71,7 +79,7 @@ function fixture() {
   const { dev, ino } = lstatSync(gitCommonDir, { bigint: true });
   const binding: ProjectBinding = { mainRoot, gitCommonDir, gitCommonIdentity: { dev: String(dev), ino: String(ino) }, gitExecutable };
   const capability = { ...pin, reviewers: [{ provider: 'anthropic' as const, id: 'claude' as const, executable: reviewer, model: 'claude-haiku-5-5' as const }] };
-  const scope: Scope = { consumerScope: 'codex-local-project', setupPolicy: 'standard-contract-v1', nodeExecutable: realpathSync.native(process.execPath) };
+  const scope: Scope = { consumerScope: 'codex-local-project', setupPolicy: 'standard-contract-v2', nodeExecutable: realpathSync.native(process.execPath) };
   return { base, mainRoot, linked, dataRoot, binding, capability, scope, path: projectRegistrationPath(dataRoot, binding) };
 }
 type Fixture = ReturnType<typeof fixture>;
@@ -317,6 +325,35 @@ describe('project writer transitions', () => {
     });
   });
 
+  test('renewing checkout A does not consent to restoration of previously revoked checkout B', async () => {
+    const f = fixture();
+    const newRoot = join(f.base, 'never-registered');
+    mkdirSync(newRoot);
+    await active(f);
+    await transact(f, async w => {
+      await install(w, 3, f.linked, f.capability, f.scope);
+      w.revoke(6);
+    });
+    const bytes = Buffer.from('# inert fixture config only\n');
+    const linkedConfig = join(f.linked, '.codex', 'config.toml');
+    const inode = lstatSync(linkedConfig, { bigint: true }).ino;
+    await transact(f, async w => {
+      const renewed = await install(w, 7, f.mainRoot, f.capability, f.scope, nativeConsent);
+      expect(renewed).toMatchObject({ revision: 10, revokedAt: 7, cleanupPending: [f.linked] });
+      const b = checkout(f.linked);
+      expect(() => w.prepare(10, f.linked, f.capability, f.scope, undefined, b.input)).toThrow(/checkout restoration requires fresh consent/i);
+      expect(w.read()).toEqual(renewed);
+      expect(readFileSync(linkedConfig)).toEqual(bytes);
+      const restored = await install(w, 10, f.linked, f.capability, f.scope, interactiveConsent);
+      expect(restored).toMatchObject({ revision: 13, revokedAt: 7, cleanupPending: [] });
+      expect(restored.checkoutReceipts.find(entry => entry.root === f.linked)).toMatchObject({ verifiedRevision: 13, revokedAt: 7, approval: interactiveConsent });
+      expect(readFileSync(linkedConfig)).toEqual(bytes);
+      expect(lstatSync(linkedConfig, { bigint: true }).ino).toBe(inode);
+      const newCheckout = await install(w, 13, newRoot, f.capability, f.scope);
+      expect(newCheckout.checkoutReceipts.find(entry => entry.root === newRoot)).toMatchObject({ verifiedRevision: 16, revokedAt: 7, approval: null });
+    });
+  });
+
   test('changes Git only after explicit revoke and new consent, retaining old pending pins and cleanup', async () => {
     const f = fixture();
     const other = { ...f.capability, version: '2.0.0', digest: 'b'.repeat(64) };
@@ -431,6 +468,53 @@ describe('transaction pinning and safe publication', () => {
     });
   });
 
+  test('refuses an equal-byte registration stage with a different physical identity', async () => {
+    const f = fixture();
+    await active(f);
+    const before = readFileSync(f.path);
+    const retired = join(f.base, 'owned-original-stage');
+    let lookalike!: string;
+    let proposed!: Buffer;
+    await transact(f, w => {
+      faults.afterTemporary = path => {
+        lookalike = path;
+        proposed = readFileSync(path);
+        renameSync(path, retired);
+        writeFileSync(path, proposed);
+      };
+      expect(() => w.revoke(3)).toThrow(/temporary.*identity/i);
+      expect(readFileSync(f.path)).toEqual(before);
+    });
+    expect(readFileSync(lookalike)).toEqual(proposed);
+    expect(readFileSync(retired)).toEqual(proposed);
+    expect(lstatSync(lookalike, { bigint: true }).ino).not.toBe(lstatSync(retired, { bigint: true }).ino);
+  });
+
+  test('refuses a same-spelling replacement of the protected registration parent', async () => {
+    const f = fixture();
+    await active(f);
+    const before = readFileSync(f.path);
+    const parent = dirname(f.path);
+    const moved = join(f.base, 'owned-original-parent');
+    let lookalike!: string;
+    let proposed!: Buffer;
+    await transact(f, w => {
+      faults.afterTemporary = path => {
+        lookalike = path;
+        proposed = readFileSync(path);
+        renameSync(parent, moved);
+        mkdirSync(parent);
+        writeFileSync(f.path, before);
+        writeFileSync(path, proposed);
+      };
+      expect(() => w.revoke(3)).toThrow(/registration parent identity/i);
+      expect(readFileSync(f.path)).toEqual(before);
+    });
+    expect(readFileSync(join(moved, 'registration.json'))).toEqual(before);
+    expect(readFileSync(lookalike)).toEqual(proposed);
+    expect(readFileSync(join(moved, lookalike.slice(parent.length + 1)))).toEqual(proposed);
+  });
+
   test('rechecks staged bytes after the final previous-record observation', async () => {
     const f = fixture();
     await active(f);
@@ -530,6 +614,22 @@ describe('transaction pinning and safe publication', () => {
     const f = fixture();
     mkdirSync(dirname(f.path), { recursive: true }); writeFileSync(f.path, bytes);
     await expect(withProjectWriter(f.dataRoot, f.binding, w => w.revoke(1))).rejects.toThrow(message);
+    expect(readFileSync(f.path, 'utf8')).toBe(bytes);
+  });
+
+  test('leaves prior standard-contract-v1 consent untouched instead of migrating or renewing it', async () => {
+    const f = fixture();
+    await active(f);
+    const previous = JSON.parse(readFileSync(f.path, 'utf8'));
+    previous.scopes[0].setupPolicy = 'standard-contract-v1';
+    const bytes = JSON.stringify(previous) + '\n';
+    writeFileSync(f.path, bytes);
+    let entered = false;
+    await expect(transact(f, w => {
+      entered = true;
+      return w.prepare(3, f.mainRoot, f.capability, f.scope, interactiveConsent);
+    })).rejects.toThrow(/unsupported protected setup policy/i);
+    expect(entered).toBe(false);
     expect(readFileSync(f.path, 'utf8')).toBe(bytes);
   });
 
