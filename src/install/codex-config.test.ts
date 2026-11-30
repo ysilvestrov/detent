@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, test } from 'vitest';
-import { planCodexConfig, planCodexConfigRestoration, planCodexConfigFromArchive, planConfigIgnore, type ServerPin } from './codex-config.js';
+import { planCodexConfig, planCodexConfigRestoration, planCodexConfigFromArchive, planConfigIgnore,
+  planLocalCodexConfig, planLocalCodexConfigRestoration, planLocalCodexConfigFromArchive, type ServerPin } from './codex-config.js';
 import type { CheckoutCleanup } from '../runtime/project-record.js';
 
 const windows = process.platform === 'win32';
@@ -22,6 +23,71 @@ const digest = (value: string | Buffer) => createHash('sha256').update(value).di
 const setup = { mode: 'setup' as const, current: null, pin, ownedBlockHash: null, namespace: 'absent' as const, tracked: false, history: null };
 const existing = { ...setup, current: Buffer.from(fragment), ownedBlockHash: digest(fragment), namespace: 'detent' as const,
   history: { verifiedRevision: 3, revokedAt: null } };
+
+describe('local-file configuration planning', () => {
+  const localSetup = { mode: 'setup' as const, current: null, pin, ownedBlockHash: null, tracked: false, history: null };
+  const localExisting = { ...localSetup, current: Buffer.from(fragment), ownedBlockHash: digest(fragment),
+    history: { verifiedRevision: 3, revokedAt: null } };
+
+  test('labels a fresh local plan without treating the label as verification', () => {
+    expect(planLocalCodexConfig(localSetup)).toEqual({
+      kind: 'change', beforeHash: null, after: Buffer.from(fragment), ownedBlockHash: digest(fragment), source: 'local-file',
+    });
+  });
+
+  test('preserves foreign bytes and returns unchanged only with the exact protected receipt', () => {
+    const outside = '# retained local comment\r\nmodel = "foreign"\r\n\n';
+    const current = Buffer.from(outside + fragment);
+    const planned = planLocalCodexConfig({ ...localExisting, current });
+    expect(planned).toEqual({ kind: 'unchanged', beforeHash: digest(current), after: current,
+      ownedBlockHash: digest(fragment), source: 'local-file' });
+    expect(current).toEqual(Buffer.from(outside + fragment));
+  });
+
+  test('keeps tracked precedence and refuses foreign namespaces, ambiguous markers, modified blocks and missing receipts', () => {
+    expect(planLocalCodexConfig({ ...localSetup, tracked: true, current: Buffer.from('not TOML\n') })).toEqual({
+      kind: 'conflict', reason: 'project Codex config is tracked', source: 'local-file',
+    });
+    expect(planLocalCodexConfig({ ...localSetup, current: Buffer.from('[mcp_servers.detent]\ncommand = "foreign"\n') })).toEqual({
+      kind: 'conflict', reason: 'detent namespace is not exclusively inside an owned block', source: 'local-file',
+    });
+    expect(planLocalCodexConfig({ ...localSetup, current: Buffer.from('# detent:codex-config begin\n') })).toEqual({
+      kind: 'needs-action', reason: 'config syntax or managed markers cannot be safely separated', source: 'local-file',
+    });
+    expect(planLocalCodexConfig({ ...localExisting, current: Buffer.from(fragment.replace('930', '931')) })).toEqual({
+      kind: 'needs-action', reason: 'owned config block differs from its protected receipt', source: 'local-file',
+    });
+    expect(planLocalCodexConfig({ ...localExisting, ownedBlockHash: null })).toEqual({
+      kind: 'needs-action', reason: 'owned config block has no protected receipt', source: 'local-file',
+    });
+  });
+
+  test('local revoke removes only the owned approval and is idempotent with its protected receipt', () => {
+    const block = fragment.replace('approval_mode = "approve"\n', 'approval_mode = "approve" # retained note\n\n[mcp_servers.detent.tools.other]\napproval_mode = "ask"\n');
+    const next = block.replace('approval_mode = "approve"', '');
+    const outside = '# before\r\n';
+    const current = Buffer.from(outside + block + '[foreign]\r\nkey = true\r\n');
+    expect(planLocalCodexConfig({ ...localExisting, mode: 'revoke', current, ownedBlockHash: digest(block) })).toEqual({
+      kind: 'change', beforeHash: digest(current), after: Buffer.from(outside + next + '[foreign]\r\nkey = true\r\n'),
+      ownedBlockHash: digest(next), source: 'local-file',
+    });
+    const revokedCurrent = Buffer.from(outside + next + '[foreign]\r\nkey = true\r\n');
+    expect(planLocalCodexConfig({ ...localExisting, mode: 'revoke', current: revokedCurrent, ownedBlockHash: digest(next) })).toEqual({
+      kind: 'unchanged', beforeHash: digest(revokedCurrent), after: revokedCurrent,
+      ownedBlockHash: digest(next), source: 'local-file',
+    });
+  });
+
+  test('requires named restoration to return a revoked approval exactly', () => {
+    const current = Buffer.from(revoked);
+    expect(planLocalCodexConfig({ ...localExisting, current, ownedBlockHash: digest(revoked) })).toEqual({
+      kind: 'needs-action', reason: 'owned approval was removed or changed; fresh consent is required', source: 'local-file',
+    });
+    expect(planLocalCodexConfigRestoration({ previous: { pin, ownedBlockHash: digest(fragment) }, current, tracked: false })).toEqual({
+      kind: 'change', beforeHash: digest(current), after: Buffer.from(fragment), ownedBlockHash: digest(fragment), source: 'local-file',
+    });
+  });
+});
 
 describe('archive-origin owned configuration proposals', () => {
   const archive: CheckoutCleanup = { root: protectedDir + '/repo', cutoff: 3, transactionId: 'a'.repeat(64), previousReceiptHash: null,
@@ -47,6 +113,31 @@ describe('archive-origin owned configuration proposals', () => {
   });
   test('refuses derived paths that cannot reproduce the archived block', () => {
     expect(planCodexConfigFromArchive({ archive, paths: { ...paths, entrypoint: paths.entrypoint + '-other' }, current: null, namespace: 'absent', tracked: false }).kind).toBe('needs-action');
+  });
+
+  test('uses only named paths and cannot replace the archived Node executable', () => {
+    const widerPaths: ServerPin = { ...paths, node: protectedDir + '/other-generation-node' };
+    expect(planCodexConfigFromArchive({ archive, paths: widerPaths, current: null, namespace: 'absent', tracked: false })).toEqual({
+      kind: 'change', beforeHash: null, after: Buffer.from(fragment), ownedBlockHash: digest(fragment),
+    });
+  });
+
+  test('labels archive ownership as local-file provenance without making it a verified receipt', () => {
+    expect(planLocalCodexConfigFromArchive({ archive, paths, current: null, tracked: false })).toEqual({
+      kind: 'change', beforeHash: null, after: Buffer.from(fragment), ownedBlockHash: digest(fragment), source: 'local-file',
+    });
+    expect(planLocalCodexConfigFromArchive({ archive: { ...archive, ownedBlockHash: 'f'.repeat(64) }, paths,
+      current: null, tracked: false })).toEqual({
+      kind: 'needs-action', reason: 'previous owned block cannot be reconstructed from its pin', source: 'local-file',
+    });
+    expect(planLocalCodexConfigFromArchive({ archive: { ...archive, pin: { ...archive.pin, nodeExecutable: protectedDir + '/other-node' } },
+      paths, current: null, tracked: false })).toEqual({
+      kind: 'needs-action', reason: 'previous owned block cannot be reconstructed from its pin', source: 'local-file',
+    });
+    expect(planLocalCodexConfigFromArchive({ archive, paths: { ...paths, entrypoint: paths.entrypoint + '-other-generation' },
+      current: null, tracked: false })).toEqual({
+      kind: 'needs-action', reason: 'previous owned block cannot be reconstructed from its pin', source: 'local-file',
+    });
   });
 });
 
