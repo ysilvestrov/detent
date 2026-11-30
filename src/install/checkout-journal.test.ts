@@ -8,7 +8,7 @@ import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeAll, describe, expect, test, vi } from 'vitest';
 import type { CheckoutIntentInput, ProjectBinding, ProtectedRecord, Scope } from '../runtime/project-record.js';
-import { parseProtectedRecord } from '../runtime/project-record.js';
+import { checkoutTransactionId, parseProtectedRecord, projectIdFor, scopeHashFor } from '../runtime/project-record.js';
 import { gitEnvironment } from '../mcp/registration.js';
 import { projectRegistrationPath, withProjectWriter, type ProjectWriter } from '../runtime/project-writer.js';
 import { applyCheckoutJournal, verifyAndActivateCheckoutJournal, type CheckoutEdit } from './checkout-journal.js';
@@ -98,7 +98,7 @@ function fixture() {
   const { dev, ino } = lstatSync(gitCommonDir, { bigint: true });
   const binding: ProjectBinding = { mainRoot: root, gitCommonDir, gitCommonIdentity: { dev: String(dev), ino: String(ino) }, gitExecutable };
   const capability = { version: '1.2.3', digest: 'a'.repeat(64), reviewers: [{ provider: 'anthropic' as const, id: 'claude' as const, executable: reviewer, model: 'claude-haiku-5-5' as const }] };
-  const scope: Scope = { consumerScope: 'codex-local-project', setupPolicy: 'standard-contract-v2', nodeExecutable };
+  const scope: Scope = { consumerScope: 'codex-local-project', setupPolicy: 'local-config-v1', nodeExecutable };
   const ignore = join(root, gitignore);
   const config = join(root, codexConfig);
   writeFileSync(ignore, ignoreBefore); writeFileSync(config, tomlBefore);
@@ -129,6 +129,40 @@ function run<T>(f: Fixture, action: (writer: ProjectWriter) => T | Promise<T>) {
 }
 
 const file = (path: string) => readFileSync(path, 'utf8');
+
+test('rejects a retired checkout intent before delivery or config publication', async () => {
+  const f = fixture();
+  const retiredScope: Scope = { ...f.scope, setupPolicy: 'standard-contract-v2' };
+  const { version, digest } = f.capability;
+  const projectId = projectIdFor(f.binding);
+  const scopeHash = scopeHashFor(f.binding, f.capability, retiredScope);
+  const input = request(f.edits);
+  const pending = {
+    root: f.root, pin: { version, digest, generation, nodeExecutable: retiredScope.nodeExecutable }, scopeHash,
+    startedRevision: 1, revokedAt: null, previousPin: null, previousReceiptHash: null,
+    steps: input.steps, ownedBlockHashes: input.ownedBlockHashes, approval: consent,
+  };
+  const record: ProtectedRecord = {
+    ...f.binding, projectId, schemaVersion: 2, revision: 1, enabled: true, capabilities: [f.capability],
+    worktrees: [{ root: f.root, configPath: f.config, version, digest, state: 'pending' }],
+    scopes: [{ version, digest, ...retiredScope, scopeHash, ...consent }],
+    cleanupPending: [], revokedAt: null, checkoutReceipts: [], checkoutCleanup: [],
+    checkoutIntent: { ...pending, id: checkoutTransactionId(projectId, pending), completed: 0 },
+  };
+  mkdirSync(join(f.dataRoot, 'projects'));
+  mkdirSync(dirname(f.path));
+  const before = Buffer.from(JSON.stringify(record));
+  writeFileSync(f.path, before);
+  const effects: string[] = [];
+  faults.afterStage = () => { effects.push('staged'); };
+  faults.afterRename = () => { effects.push('renamed'); };
+  const verify = () => { effects.push('verified'); return true; };
+  await expect.soft(run(f, w => applyCheckoutJournal(w, 1, f.root, f.edits, verify))).rejects.toThrow(/setup policy/i);
+  expect(file(f.ignore)).toBe(ignoreBefore);
+  expect(file(f.config)).toBe(tomlBefore);
+  expect(readFileSync(f.path)).toEqual(before);
+  expect(effects).toEqual([]);
+});
 
 test('checks the real Git index and effective ignore after prerequisites, before native publication, and on recovery', async () => {
   const f = fixture();

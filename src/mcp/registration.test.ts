@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { chmodSync, copyFileSync, ftruncateSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, symlinkSync, writeFileSync, writeSync, closeSync, renameSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
-import { projectIdFor, scopeHashFor, type ProjectBinding, type ProtectedRecord, type Scope } from '../runtime/project-record.js';
+import { parseProtectedRecord, projectIdFor, scopeHashFor, type ProjectBinding, type ProtectedRecord, type Scope } from '../runtime/project-record.js';
 import { projectRegistrationPath, withProjectWriter } from '../runtime/project-writer.js';
 import { gitEnvironment, parseRegistration, readAdmission, type ProjectRegistration } from './registration.js';
 
@@ -54,10 +54,10 @@ function bindingFor(f: ReturnType<typeof fixture>): ProjectBinding {
     gitCommonIdentity: { dev: String(dev), ino: String(ino) }, gitExecutable };
 }
 
-function protectedFixture(layout: 'ordinary' | 'separate' = 'ordinary') {
+function protectedFixture(layout: 'ordinary' | 'separate' = 'ordinary', setupPolicy: Scope['setupPolicy'] = 'local-config-v1') {
   const f = fixture(layout);
   const binding = bindingFor(f);
-  const scope: Scope = { consumerScope: 'codex-local-project', setupPolicy: 'standard-contract-v2', nodeExecutable: realpathSync.native(process.execPath) };
+  const scope: Scope = { consumerScope: 'codex-local-project', setupPolicy, nodeExecutable: realpathSync.native(process.execPath) };
   const reviewer = { ...f.registration.capabilities[0]!.reviewers[0]!, provider: 'anthropic' as const, model: 'claude-haiku-5-5' as const };
   const capability = { ...identity, reviewers: [reviewer] };
   const scopeHash = scopeHashFor(binding, capability, scope);
@@ -87,6 +87,13 @@ function pointGitFile(root: string, target: string): void {
 }
 
 describe('protected checkout metadata admission', () => {
+  test('denies a parsed retired scope for the exact same binding and runtime pin', async () => {
+    const f = protectedFixture('ordinary', 'standard-contract-v2');
+    const stored = JSON.parse(readFileSync(f.registrationPath, 'utf8'));
+    expect(parseProtectedRecord(stored)).toEqual(stored);
+    await expect(readAdmission(f.registrationPath, f.main, identity)).rejects.toThrow(/setup policy/i);
+  });
+
   test('denies a valid legacy host scope and preserves its original bytes through the writer', async () => {
     const f = fixture();
     const binding = bindingFor(f);
@@ -116,6 +123,7 @@ describe('protected checkout metadata admission', () => {
     ['prior standard contract', { setupPolicy: 'standard-contract-v1' }, /setup policy/i],
     ['strict policy', { setupPolicy: 'strict-v1' }, /setup policy/i],
     ['prototype policy', { setupPolicy: 'prototype' }, /setup policy/i],
+    ['local configuration probe', { setupPolicy: 'local-config-probe-v1' }, /setup policy/i],
     ['host evidence', { nativeProtectionVerified: true }, /scope.*unknown/i],
   ] as const)('rejects %s in the protected record', async (_label, fields, error) => {
     const f = protectedFixture();

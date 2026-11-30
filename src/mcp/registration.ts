@@ -230,8 +230,10 @@ export async function readAdmission(registrationPath: string, cwd: string, ident
   if (!worktree || worktree.state !== 'active') throw new Error('cwd is not an active registered worktree');
   if (worktree.version !== identity.version || worktree.digest !== identity.digest) throw new Error('runtime identity is not admitted for this worktree');
   if (registration.schemaVersion === 2) {
+    const { CURRENT_SETUP_POLICY } = await import('../runtime/project-record.js');
     const scope = registration.scopes.find((item) => item.version === identity.version && item.digest === identity.digest);
     if (!scope) throw new Error('runtime identity has no approved project scope');
+    if (scope.setupPolicy !== CURRENT_SETUP_POLICY) throw new Error('unsupported current setup policy');
     if (realpathSync.native(process.execPath) !== scope.nodeExecutable) throw new Error('running Node executable differs from the approved project scope');
     await checkedExecutable(scope.nodeExecutable, 'Node executable', true);
     await assertCommonIdentity(registration);

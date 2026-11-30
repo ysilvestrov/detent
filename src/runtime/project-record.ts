@@ -5,7 +5,12 @@ import { safeComponent, sha256 } from './contract.js';
 
 type GitCommonIdentity = { dev: string; ino: string };
 export type ProjectBinding = Pick<ProjectRegistration, 'mainRoot' | 'gitCommonDir' | 'gitExecutable'> & { gitCommonIdentity: GitCommonIdentity };
-export type Scope = { consumerScope: 'codex-local-project'; setupPolicy: 'standard-contract-v2'; nodeExecutable: string };
+export const CURRENT_SETUP_POLICY = 'local-config-v1' as const;
+export type Scope = {
+  consumerScope: 'codex-local-project';
+  setupPolicy: typeof CURRENT_SETUP_POLICY | 'standard-contract-v2';
+  nodeExecutable: string;
+};
 export type ConsentReceipt = { source: 'interactive-user' | 'native-host-approval'; operatorAssumption: ':workspace' };
 export type ScopeRecord = RuntimeIdentity & Scope & ConsentReceipt & { scopeHash: string };
 export type CheckoutStep = { subject: Subject | 'codexConfig'; path: string; beforeHash: string | null; afterHash: string | null };
@@ -63,7 +68,9 @@ export function projectIdFor(binding: ProjectBinding): string {
 
 function parseScope(value: Record<string, unknown>): Scope {
   if (value.consumerScope !== 'codex-local-project') throw new Error('unsupported protected consumer scope');
-  if (value.setupPolicy !== 'standard-contract-v2') throw new Error('unsupported protected setup policy');
+  if (value.setupPolicy !== CURRENT_SETUP_POLICY && value.setupPolicy !== 'standard-contract-v2') {
+    throw new Error('unsupported protected setup policy');
+  }
   return { consumerScope: value.consumerScope, setupPolicy: value.setupPolicy, nodeExecutable: protectedAbsolutePath(value.nodeExecutable, 'Node executable') };
 }
 

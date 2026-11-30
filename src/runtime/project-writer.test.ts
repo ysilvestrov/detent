@@ -10,7 +10,7 @@ import { gitEnvironment, readAdmission, type ProtectedCapability } from '../mcp/
 import type { PreparedReview } from '../mcp/input.js';
 import { serveMcp } from '../mcp/server.js';
 import { sha256 } from './contract.js';
-import { parseProtectedRecord, projectIdFor, scopeHashFor, type CheckoutIntentInput, type ConsentReceipt, type ProjectBinding, type ProtectedRecord, type Scope } from './project-record.js';
+import { checkoutTransactionId, parseProtectedRecord, projectIdFor, scopeHashFor, type CheckoutIntentInput, type ConsentReceipt, type ProjectBinding, type ProtectedRecord, type Scope } from './project-record.js';
 import { projectRegistrationPath, withProjectWriter, type ProjectWriter } from './project-writer.js';
 
 // Faults wrap real I/O; the writer has no testing hooks and all writes stay in owned fixtures.
@@ -79,7 +79,7 @@ function fixture() {
   const { dev, ino } = lstatSync(gitCommonDir, { bigint: true });
   const binding: ProjectBinding = { mainRoot, gitCommonDir, gitCommonIdentity: { dev: String(dev), ino: String(ino) }, gitExecutable };
   const capability = { ...pin, reviewers: [{ provider: 'anthropic' as const, id: 'claude' as const, executable: reviewer, model: 'claude-haiku-5-5' as const }] };
-  const scope: Scope = { consumerScope: 'codex-local-project', setupPolicy: 'standard-contract-v2', nodeExecutable: realpathSync.native(process.execPath) };
+  const scope: Scope = { consumerScope: 'codex-local-project', setupPolicy: 'local-config-v1', nodeExecutable: realpathSync.native(process.execPath) };
   return { base, mainRoot, linked, dataRoot, binding, capability, scope, path: projectRegistrationPath(dataRoot, binding) };
 }
 type Fixture = ReturnType<typeof fixture>;
@@ -114,7 +114,89 @@ async function active(f: Fixture) {
   await transact(f, w => install(w, null, f.mainRoot, f.capability, f.scope, interactiveConsent));
 }
 
+function storedLegacy(f: Fixture) {
+  const legacyScope: Scope = { ...f.scope, setupPolicy: 'standard-contract-v2' };
+  const scopeHash = scopeHashFor(f.binding, f.capability, legacyScope);
+  const { input } = checkout(f.mainRoot);
+  const projectId = projectIdFor(f.binding);
+  const pending = {
+    root: f.mainRoot, pin: { ...pin, generation: input.generation, nodeExecutable: legacyScope.nodeExecutable },
+    scopeHash, startedRevision: 1, revokedAt: null, previousPin: null, previousReceiptHash: null,
+    steps: input.steps, ownedBlockHashes: input.ownedBlockHashes, approval: interactiveConsent,
+  };
+  const intent = { ...pending, id: checkoutTransactionId(projectId, pending), completed: 1 };
+  const record: ProtectedRecord = {
+    ...f.binding, schemaVersion: 2, projectId, revision: 2, enabled: true, capabilities: [f.capability],
+    scopes: [{ ...pin, ...legacyScope, scopeHash, ...interactiveConsent }],
+    worktrees: [{ root: f.mainRoot, configPath: join(f.mainRoot, '.codex', 'config.toml'), ...pin, state: 'pending' }],
+    cleanupPending: [], revokedAt: null, checkoutReceipts: [], checkoutIntent: intent, checkoutCleanup: [],
+  };
+  mkdirSync(join(f.dataRoot, 'projects'));
+  mkdirSync(dirname(f.path));
+  return { record, intent };
+}
+
 describe('project writer transitions', () => {
+  test('refuses to publish a new retired scope even with a fresh receipt', async () => {
+    const f = fixture();
+    const retired: Scope = { ...f.scope, setupPolicy: 'standard-contract-v2' };
+    const { input } = checkout(f.mainRoot);
+    await expect(withProjectWriter(f.dataRoot, f.binding,
+      w => w.prepare(null, f.mainRoot, f.capability, retired, interactiveConsent, input))).rejects.toThrow(/setup policy/i);
+    expect(existsSync(dirname(f.path))).toBe(false);
+  });
+
+  test('refuses direct activation of a completed retired intent', async () => {
+    const f = fixture();
+    const { record, intent } = storedLegacy(f);
+    const before = Buffer.from(JSON.stringify(record));
+    writeFileSync(f.path, before);
+    await expect(withProjectWriter(f.dataRoot, f.binding, w => w.activate(2, f.mainRoot, {
+      transactionId: intent.id,
+      assertCheckoutCurrent: () => { throw new Error('retired intent reached publication'); },
+    }))).rejects.toThrow(/setup policy/i);
+    expect(readFileSync(f.path)).toEqual(before);
+  });
+
+  test('retains retired ownership through cleanup and admits only a freshly approved current scope', async () => {
+    const f = fixture();
+    const gitExecutable = realpathSync.native(resolve(execFileSync('git', ['--exec-path'], {
+      encoding: 'utf8', windowsHide: true, env: gitEnvironment(),
+    }).trim(), process.platform === 'win32' ? 'git.exe' : 'git'));
+    execFileSync(gitExecutable, ['init', '-q', '-b', 'main'], { cwd: f.mainRoot, windowsHide: true, env: gitEnvironment() });
+    f.binding = { ...f.binding, gitExecutable };
+    const { record, intent } = storedLegacy(f);
+    const oldReceipt = {
+      root: f.mainRoot, pin: intent.pin, scopeHash: intent.scopeHash, verifiedRevision: 3, revokedAt: null,
+      transactionId: intent.id, ownedBlockHashes: intent.ownedBlockHashes, approval: interactiveConsent,
+    };
+    record.revision = 3;
+    record.worktrees[0]!.state = 'active';
+    record.checkoutIntent = null;
+    record.checkoutReceipts = [oldReceipt];
+    writeFileSync(f.path, JSON.stringify(record));
+    const { input, edits } = checkout(f.mainRoot);
+    const localScope = { ...f.scope, setupPolicy: 'local-config-v1' } as Scope;
+    await transact(f, async w => {
+      expect(w.read()?.checkoutReceipts).toEqual([oldReceipt]);
+      expect(w.revoke(3)).toMatchObject({ enabled: false, revokedAt: 4, cleanupPending: [f.mainRoot], checkoutReceipts: [oldReceipt] });
+      expect(w.cleaned(4, f.mainRoot)).toMatchObject({ revision: 5, revokedAt: 4, cleanupPending: [], checkoutReceipts: [oldReceipt] });
+      const before = readFileSync(f.path);
+      expect(() => w.prepare(5, f.mainRoot, f.capability, localScope, undefined, input)).toThrow(/requires fresh consent after revocation/i);
+      expect(readFileSync(f.path)).toEqual(before);
+      const pending = w.prepare(5, f.mainRoot, f.capability, localScope, interactiveConsent, input);
+      expect(pending.checkoutReceipts).toEqual([oldReceipt]);
+      expect(pending.checkoutIntent).toMatchObject({ previousPin: oldReceipt.pin, previousReceiptHash: sha256(JSON.stringify(oldReceipt)), revokedAt: 4 });
+      const activated = await complete(w, pending.revision, f.mainRoot, edits);
+      expect(activated.checkoutReceipts).toEqual([{
+        ...oldReceipt, transactionId: pending.checkoutIntent!.id, scopeHash: pending.scopes[0]!.scopeHash, verifiedRevision: 8, revokedAt: 4,
+      }]);
+      expect(activated.scopes[0]!.setupPolicy).toBe('local-config-v1');
+      expect(activated.scopes[0]!.scopeHash).not.toBe(oldReceipt.scopeHash);
+      expect(await readAdmission(f.path, f.mainRoot, pin)).toMatchObject({ root: f.mainRoot, registration: activated });
+    });
+  });
+
   test('round-trips a parsed binding and its scope at a different pin through a new registration', async () => {
     const f = fixture();
     await active(f);

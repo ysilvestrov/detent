@@ -16,7 +16,8 @@ const binding: ProjectBinding = {
   gitCommonIdentity: { dev: '0', ino: '9007199254740993' },
 };
 const capability = { ...identity, reviewers: [{ provider: 'anthropic' as const, id: 'claude' as const, executable: paths.reviewer, model: 'claude-haiku-5-5' as const }] };
-const scope: Scope = { consumerScope: 'codex-local-project', setupPolicy: 'standard-contract-v2', nodeExecutable: paths.nodeExecutable };
+const scope: Scope = { consumerScope: 'codex-local-project', setupPolicy: 'local-config-v1', nodeExecutable: paths.nodeExecutable };
+const retiredScope: Scope = { ...scope, setupPolicy: 'standard-contract-v2' };
 const approval = { source: 'interactive-user' as const, operatorAssumption: ':workspace' as const };
 const generation = '00000000-0000-4000-8000-000000000001';
 const ownedBlockHashes = { agents: null, claude: null, configIgnore: null, codexConfig: 'c'.repeat(64) };
@@ -62,7 +63,7 @@ describe('protected project scope hashing', () => {
     expect(createHash('sha256').update(projectPreimage).digest('hex')).toBe('f0abc302e0dbe8f81d66f41e35764729bf99a7f5b0a01e8eda57c16853e591ec');
     expect(createHash('sha256').update(scopePreimage).digest('hex')).toBe('d7373d1105a531da332a2abbf26dfa442bdc97c1ae02bfa3b027ffff33726cc4');
     expect(projectIdFor(binding)).toBe('f0abc302e0dbe8f81d66f41e35764729bf99a7f5b0a01e8eda57c16853e591ec');
-    expect(scopeHashFor(binding, capability, scope)).toBe('d7373d1105a531da332a2abbf26dfa442bdc97c1ae02bfa3b027ffff33726cc4');
+    expect(scopeHashFor(binding, capability, retiredScope)).toBe('d7373d1105a531da332a2abbf26dfa442bdc97c1ae02bfa3b027ffff33726cc4');
   });
 
   test.skipIf(process.platform !== 'win32')('pins single-separator Windows paths and case coding to an independent literal vector', () => {
@@ -72,22 +73,30 @@ describe('protected project scope hashing', () => {
     expect(createHash('sha256').update(projectPreimage).digest('hex')).toBe('ef20d1b88846e1225e045639d24fe15eca9424304be8a8947e36517e626eb1a1');
     expect(createHash('sha256').update(scopePreimage).digest('hex')).toBe('01f91b62515b5e4828d67e2911a1261d624250198d4abcaae6a9a981fedf7171');
     expect(projectIdFor(binding)).toBe('ef20d1b88846e1225e045639d24fe15eca9424304be8a8947e36517e626eb1a1');
-    expect(scopeHashFor(binding, capability, scope)).toBe('01f91b62515b5e4828d67e2911a1261d624250198d4abcaae6a9a981fedf7171');
+    expect(scopeHashFor(binding, capability, retiredScope)).toBe('01f91b62515b5e4828d67e2911a1261d624250198d4abcaae6a9a981fedf7171');
     const distinct = { ...binding, mainRoot: binding.mainRoot.toUpperCase(), gitCommonDir: binding.gitCommonDir.toUpperCase() };
     expect(projectIdFor(distinct)).toBe(projectIdFor(binding));
-    expect(scopeHashFor(distinct, capability, scope)).not.toBe(scopeHashFor(binding, capability, scope));
+    expect(scopeHashFor(distinct, capability, retiredScope)).not.toBe(scopeHashFor(binding, capability, retiredScope));
+  });
+
+  test.skipIf(process.platform === 'win32')('pins the current POSIX scope hash', () => {
+    expect(scopeHashFor(binding, capability, scope)).toBe('50d70c64fdb03d681bba19a3a7d17d27c5ef2faef58c809e4feac14805647a47');
+  });
+
+  test.skipIf(process.platform !== 'win32')('pins the current Windows scope hash', () => {
+    expect(scopeHashFor(binding, capability, scope)).toBe('dcaca23af7de8e0e900805aea53d5c6a3aec8b3d58cd29bb945c3d5b6c7c37d1');
   });
 
   test.skipIf(process.platform === 'win32')('accepts a parsed protected record as a typed POSIX binding', () => {
     const parsed: ProtectedRecord = parseProtectedRecord(record());
     const protectedBinding: ProjectBinding = parsed;
-    expect(scopeHashFor(protectedBinding, capability, scope)).toBe('d7373d1105a531da332a2abbf26dfa442bdc97c1ae02bfa3b027ffff33726cc4');
+    expect(scopeHashFor(protectedBinding, capability, retiredScope)).toBe('d7373d1105a531da332a2abbf26dfa442bdc97c1ae02bfa3b027ffff33726cc4');
   });
 
   test.skipIf(process.platform !== 'win32')('accepts a parsed protected record as a typed Windows binding', () => {
     const parsed: ProtectedRecord = parseProtectedRecord(record());
     const protectedBinding: ProjectBinding = parsed;
-    expect(scopeHashFor(protectedBinding, capability, scope)).toBe('01f91b62515b5e4828d67e2911a1261d624250198d4abcaae6a9a981fedf7171');
+    expect(scopeHashFor(protectedBinding, capability, retiredScope)).toBe('01f91b62515b5e4828d67e2911a1261d624250198d4abcaae6a9a981fedf7171');
   });
 
   test('excludes Git executable from project identity', () => {
@@ -127,6 +136,7 @@ describe('protected project scope hashing', () => {
     ['unknown consumer scope', { ...scope, consumerScope: 'codex-cli' }, /consumer scope/i],
     ['strict setup policy', { ...scope, setupPolicy: 'strict-v1' }, /setup policy/i],
     ['prior standard contract', { ...scope, setupPolicy: 'standard-contract-v1' }, /setup policy/i],
+    ['local configuration probe', { ...scope, setupPolicy: 'local-config-probe-v1' }, /setup policy/i],
   ] as const)('does not hash %s as supported consent', (_label, change, error) => {
     expect(() => scopeHashFor(binding, capability, change as unknown as Scope)).toThrow(error);
   });
@@ -140,6 +150,18 @@ describe('protected project scope hashing', () => {
 });
 
 describe('protected project records', () => {
+  test('round-trips an active local-config-v1 record', () => {
+    const scopeHash = process.platform === 'win32'
+      ? 'dcaca23af7de8e0e900805aea53d5c6a3aec8b3d58cd29bb945c3d5b6c7c37d1'
+      : '50d70c64fdb03d681bba19a3a7d17d27c5ef2faef58c809e4feac14805647a47';
+    const value = {
+      ...record(),
+      scopes: [{ ...identity, ...scope, scopeHash, ...approval }],
+      checkoutReceipts: [inertCheckoutReceipt(paths.mainRoot, scopeHash, 3)],
+    };
+    expect(parseProtectedRecord(JSON.parse(JSON.stringify(value)))).toEqual(value);
+  });
+
   test('validates nonexistent offline inventory and preserves protected admission fields', () => {
     const value = record();
     const offline = join(paths.mainRoot, 'offline');

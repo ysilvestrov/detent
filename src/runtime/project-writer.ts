@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { closeSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ProtectedCapability, RuntimeIdentity } from '../mcp/registration.js';
-import { checkoutReceiptHash, checkoutTransactionId, checkoutWasRevoked, parseCheckoutIntentInput, parseConsentReceipt, parseProtectedRecord, projectIdFor, scopeHashFor, type CheckoutIntentInput, type CheckoutReceipt, type ConsentReceipt, type ProjectBinding, type ProtectedRecord, type Scope } from './project-record.js';
+import { CURRENT_SETUP_POLICY, checkoutReceiptHash, checkoutTransactionId, checkoutWasRevoked, parseCheckoutIntentInput, parseConsentReceipt, parseProtectedRecord, projectIdFor, scopeHashFor, type CheckoutIntentInput, type CheckoutReceipt, type ConsentReceipt, type ProjectBinding, type ProtectedRecord, type Scope } from './project-record.js';
 import { protectedPath, withProtectedLock, type Locked, type WriterLease } from './protected-lock.js';
 
 export interface ProjectWriter {
@@ -171,6 +171,7 @@ function writerFor(dataRoot: string, binding: ProjectBinding, lease: WriterLease
     assertCurrent: expectedRevision,
     prepare(expected, root, capability, scope, freshConsent, checkout) {
       expectedRevision(expected);
+      if (scope.setupPolicy !== CURRENT_SETUP_POLICY) throw new Error('unsupported current setup policy');
       const receipt = freshConsent === undefined ? undefined : parseConsentReceipt(freshConsent);
       const scopeHash = scopeHashFor(binding, capability, scope);
       const proposed = checkout === undefined ? undefined : parseCheckoutIntentInput(checkout);
@@ -272,12 +273,16 @@ function writerFor(dataRoot: string, binding: ProjectBinding, lease: WriterLease
       if (!next.enabled) conflict('registration disabled; scope revoked');
       const tree = next.worktrees.find(item => item.root === root);
       if (!tree) return conflict('worktree outside inventory');
-      if (!next.scopes.some(item => samePin(item, tree))) conflict('worktree has no current scope');
+      const currentScope = next.scopes.find(item => samePin(item, tree));
+      if (!currentScope) return conflict('worktree has no current scope');
+      if (currentScope.setupPolicy !== CURRENT_SETUP_POLICY) throw new Error('unsupported current setup policy');
       const intent = next.checkoutIntent;
       if (intent === null && verified === undefined && tree.state === 'active') return next;
       if (!intent || intent.root !== root || intent.completed !== intent.steps.length || verified?.transactionId !== intent.id) {
         return conflict('activation requires the complete verified checkout intent');
       }
+      const intentScope = next.scopes.find(item => samePin(item, intent.pin) && item.scopeHash === intent.scopeHash);
+      if (!intentScope || intentScope.setupPolicy !== CURRENT_SETUP_POLICY) throw new Error('unsupported current setup policy');
       const receipt: CheckoutReceipt = {
         root, pin: intent.pin, scopeHash: intent.scopeHash, verifiedRevision: nextRevision(snapshot), revokedAt: intent.revokedAt,
         transactionId: intent.id, ownedBlockHashes: intent.ownedBlockHashes, approval: intent.approval,
