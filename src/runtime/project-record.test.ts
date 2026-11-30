@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 import { parseRegistration, readAdmission, type Capability, type ProjectRegistration, type ProtectedCapability } from '../mcp/registration.js';
-import { checkoutTransactionId, parseProtectedRecord, projectIdFor, scopeHashFor, type CheckoutIntent, type CheckoutReceipt, type ProjectBinding, type ProtectedRecord, type Scope } from './project-record.js';
+import { checkoutReceiptHash, checkoutTransactionId, parseProtectedRecord, projectIdFor, scopeHashFor, type CheckoutIntent, type CheckoutReceipt, type ProjectBinding, type ProtectedRecord, type Scope } from './project-record.js';
 
 const identity = { version: '1.2.3', digest: 'a'.repeat(64) };
 const paths = process.platform === 'win32'
@@ -23,6 +23,7 @@ const generation = '00000000-0000-4000-8000-000000000001';
 const ownedBlockHashes = { agents: null, claude: null, configIgnore: null, codexConfig: 'c'.repeat(64) };
 const inertCheckoutReceipt = (root: string, scopeHash: string, verifiedRevision: number, nodeExecutable = scope.nodeExecutable): CheckoutReceipt => ({
   root, pin: { ...identity, generation, nodeExecutable }, scopeHash, verifiedRevision, revokedAt: null, transactionId: 'd'.repeat(64), ownedBlockHashes, approval,
+  verificationKind: 'local-file',
 });
 
 function record(): ProtectedRecord {
@@ -160,6 +161,50 @@ describe('protected project records', () => {
       checkoutReceipts: [inertCheckoutReceipt(paths.mainRoot, scopeHash, 3)],
     };
     expect(parseProtectedRecord(JSON.parse(JSON.stringify(value)))).toEqual(value);
+  });
+
+  test('requires local-file provenance for an active current receipt', () => {
+    const missing = record();
+    delete missing.checkoutReceipts[0]!.verificationKind;
+    expect(() => parseProtectedRecord(missing)).toThrow(/local-file|verification kind/i);
+
+    const unknown = record() as unknown as Record<string, unknown>;
+    const receipts = unknown.checkoutReceipts as Record<string, unknown>[];
+    receipts[0]!.verificationKind = 'native-config';
+    expect(() => parseProtectedRecord(unknown)).toThrow(/verification kind/i);
+  });
+
+  test('preserves a legacy receipt shape, hash, intent link, and archive link without inventing provenance', () => {
+    const { recordValue, intent } = pendingIntent();
+    const legacyReceipt = recordValue.checkoutReceipts[0]!;
+    delete legacyReceipt.verificationKind;
+    const baseline = process.platform === 'win32'
+      ? '90151b94393fcd52bdf989a1f1dab9d06334a7fc06963288fc781886fa07e83c'
+      : '16724f1da635652fabefcd4a355b1dfa87b1061d377b6e9c4352b12ca05250f3';
+    expect(createHash('sha256').update(JSON.stringify(legacyReceipt)).digest('hex')).toBe(baseline);
+    expect(checkoutReceiptHash(legacyReceipt)).toBe(baseline);
+    intent.previousReceiptHash = baseline;
+    const { id: _oldId, completed, ...unsigned } = intent;
+    recordValue.checkoutIntent = { ...intent, id: checkoutTransactionId(recordValue.projectId, unsigned), completed };
+
+    const parsedIntent = parseProtectedRecord(recordValue);
+    expect(parsedIntent.checkoutReceipts[0]).toEqual(legacyReceipt);
+    expect(Object.hasOwn(parsedIntent.checkoutReceipts[0]!, 'verificationKind')).toBe(false);
+    expect(parsedIntent.checkoutIntent?.previousReceiptHash).toBe(baseline);
+
+    const retired: ProtectedRecord = structuredClone(recordValue);
+    retired.enabled = false;
+    retired.scopes = [];
+    retired.revision = 5;
+    retired.revokedAt = 5;
+    retired.checkoutIntent = null;
+    retired.checkoutCleanup = [{
+      root: paths.mainRoot, cutoff: 5, transactionId: 'e'.repeat(64), previousReceiptHash: baseline,
+      pin: legacyReceipt.pin, beforeHash: 'd'.repeat(64), afterHash: 'f'.repeat(64), ownedBlockHash: ownedBlockHashes.codexConfig,
+    }];
+    const parsedRetired = parseProtectedRecord(retired);
+    expect(parsedRetired.checkoutCleanup[0]!.previousReceiptHash).toBe(baseline);
+    expect(Object.hasOwn(parsedRetired.checkoutReceipts[0]!, 'verificationKind')).toBe(false);
   });
 
   test('validates nonexistent offline inventory and preserves protected admission fields', () => {

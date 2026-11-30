@@ -60,14 +60,14 @@
 
 Для нових функцій експортувати придатні для caller named input aliases. `LocalConfigPlan = ConfigPlan & { source:'local-file' }`: source описує джерело планування, не факт післязаписної перевірки. Namespace визначає сам парсер тих самих current bytes: block absent → absent, відокремлений managed block → detent, неоднозначність/foreign detent namespace → чинний conflict. Старі функції й їхній native-observation контракт лишаються для існуючих callers; спільний parser не дублюється. Нові callers не передають `namespace='detent'` як вигаданий native-доказ.
 
-- [ ] Red-тести нового local setup з порожнім current та зі сторонніми ключами/коментарями: source точно local-file, збереження foreign bytes, unchanged після повторного планування з exact owned hash.
-- [ ] Red-тести tracked config, foreign detent namespace, неоднозначні markers, modified own fragment і missing/невірний receipt: відмова зі збереженням current; source не перетворює відмову на право запису.
-- [ ] Red-тест local mode=revoke: прибирає тільки власний approve, зберігає server/foreign bytes/comments; повторний revoke повертає unchanged із точними байтами.
-- [ ] Red-тест explicit restoration після revoke: звичайний local setup не повертає approve, named restoration повертає лише точний попередній fragment; попередній native proof не вигадується.
-- [ ] Виправити перенесений Minor: planCodexConfigFromArchive копіює лише named entrypoint/registration із paths; надлишковий runtime object ServerPin не може підмінити node з archive. Тест передає ширший paths із іншим node й перевіряє використання archive node та точний захищений block hash.
-- [ ] Red-тести local archive restoration: скасований fragment не видається за verified receipt; інший node/owned hash або entrypoint, виведений з іншої generation, лишає conflict/needs-action. Сам planner не отримує generation окремо; повний generation/pin guard лишається writer-інваріантом. Cutoff/history не послаблюються.
-- [ ] Запустити `npx vitest run src/install/codex-config.test.ts`, підтвердити red нових API, реалізувати wrappers на чинному parser, далі targeted green і `npm run gate`.
-- [ ] Окремий commit `feat: distinguish local Codex configuration planning`; незалежне task review з включеним перенесеним Minor.
+- [x] Red-тести нового local setup з порожнім current та зі сторонніми ключами/коментарями: source точно local-file, збереження foreign bytes, unchanged після повторного планування з exact owned hash.
+- [x] Red-тести tracked config, foreign detent namespace, неоднозначні markers, modified own fragment і missing/невірний receipt: відмова зі збереженням current; source не перетворює відмову на право запису.
+- [x] Red-тест local mode=revoke: прибирає тільки власний approve, зберігає server/foreign bytes/comments; повторний revoke повертає unchanged із точними байтами.
+- [x] Red-тест explicit restoration після revoke: звичайний local setup не повертає approve, named restoration повертає лише точний попередній fragment; попередній native proof не вигадується.
+- [x] Виправити перенесений Minor: planCodexConfigFromArchive копіює лише named entrypoint/registration із paths; надлишковий runtime object ServerPin не може підмінити node з archive. Тест передає ширший paths із іншим node й перевіряє використання archive node та точний захищений block hash.
+- [x] Red-тести local archive restoration: скасований fragment не видається за verified receipt; інший node/owned hash або entrypoint, виведений з іншої generation, лишає conflict/needs-action. Сам planner не отримує generation окремо; повний generation/pin guard лишається writer-інваріантом. Cutoff/history не послаблюються.
+- [x] Запустити `npx vitest run src/install/codex-config.test.ts`, підтвердити red нових API, реалізувати wrappers на чинному parser, далі targeted green і `npm run gate`.
+- [x] Окремий commit `feat: distinguish local Codex configuration planning`; незалежне task review з включеним перенесеним Minor.
 
 ## Завдання 3: локальні journal verification та receipt provenance
 

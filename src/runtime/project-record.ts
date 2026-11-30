@@ -20,6 +20,7 @@ export type CheckoutIntentInput = { generation: string; steps: readonly Checkout
 export type CheckoutReceipt = {
   root: string; pin: CheckoutPin; scopeHash: string; verifiedRevision: number; revokedAt: number | null;
   transactionId: string; ownedBlockHashes: OwnedBlockHashes; approval: ConsentReceipt | null;
+  verificationKind?: 'local-file';
 };
 export type CheckoutIntent = {
   root: string; pin: CheckoutPin; scopeHash: string; startedRevision: number; revokedAt: number | null;
@@ -200,7 +201,15 @@ function checkoutState(value: Record<string, unknown>, record: Pick<ProtectedRec
   const receipts = new Map<string, CheckoutReceipt>();
   for (const entry of value.checkoutReceipts) {
     if (!object(entry)) throw new Error('invalid protected checkout receipt');
-    exactKeys(entry, ['root', 'pin', 'scopeHash', 'verifiedRevision', 'revokedAt', 'transactionId', 'ownedBlockHashes', 'approval'], 'checkout receipt');
+    const required = ['root', 'pin', 'scopeHash', 'verifiedRevision', 'revokedAt', 'transactionId', 'ownedBlockHashes', 'approval'] as const;
+    if (Object.keys(entry).some(key => ![...required, 'verificationKind'].includes(key))
+      || required.some(key => !Object.hasOwn(entry, key))) {
+      throw new Error('invalid protected checkout receipt: unknown or missing field');
+    }
+    const hasVerificationKind = Object.hasOwn(entry, 'verificationKind');
+    if (hasVerificationKind && entry.verificationKind !== 'local-file') {
+      throw new Error('invalid protected checkout verification kind');
+    }
     const root = protectedAbsolutePath(entry.root, 'checkout receipt root');
     if (!inventory.has(root) || receipts.has(root)) throw new Error('invalid protected checkout receipt root');
     const verifiedRevision = checkoutRevision(entry.verifiedRevision, revision);
@@ -209,7 +218,8 @@ function checkoutState(value: Record<string, unknown>, record: Pick<ProtectedRec
     if (revokedAt !== null && cutoff !== revokedAt && verifiedRevision >= revokedAt) throw new Error('invalid protected checkout receipt chronology');
     receipts.set(root, { root, pin: checkoutPin(entry.pin, capabilities), scopeHash: hash(entry.scopeHash, 'checkout scope'),
       verifiedRevision, revokedAt: cutoff, transactionId: hash(entry.transactionId, 'checkout transaction'),
-      ownedBlockHashes: blocks(entry.ownedBlockHashes), approval: checkoutApproval(entry.approval) });
+      ownedBlockHashes: blocks(entry.ownedBlockHashes), approval: checkoutApproval(entry.approval),
+      ...(hasVerificationKind ? { verificationKind: 'local-file' as const } : {}) });
   }
   for (const tree of worktrees) {
     if (tree.state !== 'active') continue;
@@ -218,6 +228,9 @@ function checkoutState(value: Record<string, unknown>, record: Pick<ProtectedRec
     if (!receipt || !scope || runtimeKey(receipt.pin) !== runtimeKey(tree) || receipt.pin.nodeExecutable !== scope.nodeExecutable
       || receipt.revokedAt !== revokedAt || receipt.scopeHash !== scope.scopeHash) {
       throw new Error('active worktree has no matching verified checkout receipt');
+    }
+    if (scope.setupPolicy === CURRENT_SETUP_POLICY && receipt.verificationKind !== 'local-file') {
+      throw new Error('active current checkout receipt requires local-file verification kind');
     }
   }
   if (!Array.isArray(value.checkoutCleanup) || value.checkoutCleanup.length > worktrees.length) throw new Error('invalid protected checkout cleanup evidence');

@@ -7,6 +7,12 @@ import { CURRENT_SETUP_POLICY, type CheckoutStep, type ProtectedRecord } from '.
 import type { ProjectWriter } from '../runtime/project-writer.js';
 
 export type CheckoutEdit = Omit<CheckoutStep, 'afterHash'> & { after: Buffer | null };
+export type LocalCheckoutTarget = {
+  phase: 'before-config' | 'after-config'; root: string; transactionId: string; configHash: string | null;
+};
+export type LocalCheckoutVerification = {
+  kind: 'local-file'; root: string; transactionId: string; configHash: string | null;
+};
 
 type Identity = { dev: bigint; ino: bigint };
 type File = { identity: Identity; hash: string; bytes: Buffer };
@@ -145,32 +151,58 @@ function inspectAttempt(writer: ProjectWriter, expected: number, root: string, e
   return { record, intent, plan, write, assertAll };
 }
 
+type LocalTargetCapture = {
+  target: LocalCheckoutTarget; root: string; transactionId: string; configHash: string | null;
+};
+
+function localTarget(phase: LocalCheckoutTarget['phase'], attempt: ReturnType<typeof inspectAttempt>): LocalTargetCapture {
+  const config = attempt.plan.at(-1);
+  if (!config) return conflict('checkout intent has no config image');
+  const root = attempt.intent.root;
+  const transactionId = attempt.intent.id;
+  const configHash = config.file?.hash ?? null;
+  return { target: Object.freeze({ phase, root, transactionId, configHash }), root, transactionId, configHash };
+}
+
+function assertLocalVerification(value: unknown, captured: LocalTargetCapture): asserts value is LocalCheckoutVerification {
+  if (typeof value !== 'object' || value === null
+    || (value as Record<string, unknown>).kind !== 'local-file'
+    || (value as Record<string, unknown>).root !== captured.root
+    || (value as Record<string, unknown>).transactionId !== captured.transactionId
+    || (value as Record<string, unknown>).configHash !== captured.configHash) {
+    throw new Error('local checkout verification does not match the captured target');
+  }
+}
+
 // Trusted setup or repair recomputes the edits from the pinned package,
 // checkout and prior state. The intent indexes hashes and keeps TOML last.
 // The project lease serializes cooperating Detent writers. These observations
 // support process recovery on a working filesystem, not conditional replacement
 // against external editors or storage-crash publication ordering.
-// The mandatory trusted check runs after prerequisite checkpoints and before
-// the native step. It must inspect actual Git index/ignore and fresh native
-// prerequisites; matching planned bytes alone is insufficient.
-export function applyCheckoutJournal(writer: ProjectWriter, expected: number, root: string, edits: readonly CheckoutEdit[], beforeNative: () => boolean): ProtectedRecord;
-export function applyCheckoutJournal(writer: ProjectWriter, expected: number, root: string, edits: readonly CheckoutEdit[], beforeNative: () => Promise<boolean>): Promise<ProtectedRecord>;
-export function applyCheckoutJournal(writer: ProjectWriter, expected: number, root: string, edits: readonly CheckoutEdit[], beforeNative: () => boolean | Promise<boolean>): ProtectedRecord | Promise<ProtectedRecord> {
-  if (typeof beforeNative !== 'function') return conflict('pre-native verification callback is required');
+// The mandatory local check runs after prerequisite checkpoints and before
+// project config publication. It must inspect actual local ownership/config,
+// Git index/ignore, binding, generation, and static paths; matching planned
+// bytes alone is insufficient and does not prove effective/native policy.
+export function applyCheckoutJournal(writer: ProjectWriter, expected: number, root: string, edits: readonly CheckoutEdit[], beforeConfig: (target: LocalCheckoutTarget) => LocalCheckoutVerification): ProtectedRecord;
+export function applyCheckoutJournal(writer: ProjectWriter, expected: number, root: string, edits: readonly CheckoutEdit[], beforeConfig: (target: LocalCheckoutTarget) => Promise<LocalCheckoutVerification>): Promise<ProtectedRecord>;
+export function applyCheckoutJournal(writer: ProjectWriter, expected: number, root: string, edits: readonly CheckoutEdit[], beforeConfig: (target: LocalCheckoutTarget) => LocalCheckoutVerification | Promise<LocalCheckoutVerification>): ProtectedRecord | Promise<ProtectedRecord> {
+  if (typeof beforeConfig !== 'function') return conflict('pre-config verification callback is required');
   const attempt = inspectAttempt(writer, expected, root, edits);
+  const captured = localTarget('before-config', attempt);
   let current = attempt.record;
   function checked(finish: () => ProtectedRecord): ProtectedRecord | Promise<ProtectedRecord> {
     const revision = current.revision;
     const complete = (verified: unknown): ProtectedRecord => {
       attempt.assertAll(revision);
-      if (verified !== true) throw new Error('checkout pre-native prerequisites were not verified');
+      assertLocalVerification(verified, captured);
       return finish();
     };
     attempt.assertAll(revision);
-    let verified: boolean | Promise<boolean>;
-    try { verified = beforeNative(); }
+    let verified: LocalCheckoutVerification | Promise<LocalCheckoutVerification>;
+    try { verified = beforeConfig(captured.target); }
     catch (error) { attempt.assertAll(revision); throw error; }
-    if (verified !== null && typeof verified === 'object' && typeof verified.then === 'function') {
+    if (verified !== null && typeof verified === 'object'
+      && typeof (verified as { then?: unknown }).then === 'function') {
       return Promise.resolve(verified).then(complete, error => { attempt.assertAll(revision); throw error; });
     }
     return complete(verified);
@@ -194,15 +226,16 @@ export function applyCheckoutJournal(writer: ProjectWriter, expected: number, ro
   return checked(() => current);
 }
 
-// The caller must freshly verify the exact native configuration, including
-// layer origins, trust and requirements. The coordinator guards the full byte
-// plan and physical ancestors across that await and registration publication.
-export async function verifyAndActivateCheckoutJournal(writer: ProjectWriter, expected: number, root: string, edits: readonly CheckoutEdit[], verify: () => Promise<boolean>): Promise<ProtectedRecord> {
+// The caller must freshly verify the completed local project configuration and
+// its binding. The coordinator guards the full byte plan and physical ancestors
+// across that await and registration publication; this is not native proof.
+export async function verifyAndActivateCheckoutJournal(writer: ProjectWriter, expected: number, root: string, edits: readonly CheckoutEdit[], verify: (target: LocalCheckoutTarget) => Promise<LocalCheckoutVerification>): Promise<ProtectedRecord> {
   const attempt = inspectAttempt(writer, expected, root, edits);
   if (attempt.intent.completed !== attempt.intent.steps.length) return conflict('checkout intent is incomplete');
   const assertCheckoutCurrent = () => attempt.assertAll(expected);
-  let verified: boolean;
-  try { verified = await verify(); } finally { assertCheckoutCurrent(); }
-  if (verified !== true) throw new Error('checkout native configuration was not verified');
-  return writer.activate(expected, root, { transactionId: attempt.intent.id, assertCheckoutCurrent });
+  const captured = localTarget('after-config', attempt);
+  let verified: LocalCheckoutVerification;
+  try { verified = await verify(captured.target); } finally { assertCheckoutCurrent(); }
+  assertLocalVerification(verified, captured);
+  return writer.activate(expected, root, { kind: verified.kind, transactionId: attempt.intent.id, assertCheckoutCurrent });
 }

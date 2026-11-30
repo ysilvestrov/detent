@@ -3,7 +3,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import type { ProtectedCapability } from '../../mcp/registration.js';
 import type { CheckoutIntentInput, ConsentReceipt, ProjectBinding, Scope } from '../../runtime/project-record.js';
 import { withProjectWriter } from '../../runtime/project-writer.js';
-import { applyCheckoutJournal, verifyAndActivateCheckoutJournal, type CheckoutEdit } from '../checkout-journal.js';
+import { applyCheckoutJournal, verifyAndActivateCheckoutJournal, type CheckoutEdit, type LocalCheckoutTarget, type LocalCheckoutVerification } from '../checkout-journal.js';
 
 export type CheckoutChildRequest = {
   dataRoot: string;
@@ -19,6 +19,9 @@ export type CheckoutChildRequest = {
 const [requestPath, boundary] = process.argv.slice(2) as [string, string];
 const { dataRoot, root, binding, capability, scope, consent, edit, intent } = JSON.parse(fs.readFileSync(requestPath, 'utf8')) as CheckoutChildRequest;
 const edits: CheckoutEdit[] = [{ ...edit, after: Buffer.from(edit.after, 'base64') }];
+const localVerification = (target: LocalCheckoutTarget): LocalCheckoutVerification => ({
+  kind: 'local-file', root: target.root, transactionId: target.transactionId, configHash: target.configHash,
+});
 
 function terminate(): never {
   process.kill(process.pid, 'SIGKILL');
@@ -55,8 +58,8 @@ try {
     if (boundary === 'recover') {
       const saved = writer.read();
       if (!saved?.checkoutIntent) throw new Error('fixture did not reopen a pending intent');
-      const checkpointed = applyCheckoutJournal(writer, saved.revision, root, edits, () => true);
-      const active = await verifyAndActivateCheckoutJournal(writer, checkpointed.revision, root, edits, async () => true);
+      const checkpointed = applyCheckoutJournal(writer, saved.revision, root, edits, target => localVerification(target));
+      const active = await verifyAndActivateCheckoutJournal(writer, checkpointed.revision, root, edits, async target => localVerification(target));
       return { reopened: saved.revision, active: active.revision, transactionId: active.checkoutReceipts[0]!.transactionId };
     }
     if (boundary === 'revoke') return { revokedAt: writer.revoke(1).revokedAt };
@@ -67,7 +70,7 @@ try {
       await new Promise(resolve => setTimeout(resolve, 12_000));
       throw new Error('fixture holder timed out');
     }
-    const written = applyCheckoutJournal(writer, pending.revision, root, edits, () => true);
+    const written = applyCheckoutJournal(writer, pending.revision, root, edits, target => localVerification(target));
     return verifyAndActivateCheckoutJournal(writer, written.revision, root, edits, async () => {
       if (boundary === 'activation') terminate();
       throw new Error('fixture did not stop at the requested boundary');
