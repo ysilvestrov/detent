@@ -7,13 +7,16 @@ type ConfigFailure = { kind: 'conflict' | 'needs-action'; reason: string };
 export type ConfigPlan =
   | { kind: 'change' | 'unchanged'; beforeHash: string | null; after: Buffer | null; ownedBlockHash: string | null }
   | ConfigFailure;
+export type LocalConfigPlan = ConfigPlan & { source: 'local-file' };
 type Input = {
   mode: 'setup' | 'revoke'; current: Buffer | null; pin: ServerPin; ownedBlockHash: string | null;
   /** Protected history, or null for a new checkout. A null verified revision
    * means archived canceled ownership, which requires a recorded cutoff and
    * is not a verified receipt or authority to restore a block. */
   history: { verifiedRevision: number | null; revokedAt: number | null } | null;
-  /** Trusted internal native proof for this exact project layer and previous file, never a CLI/proposal assertion. */
+  /** Trusted internal namespace observation for this exact current project file.
+   * Legacy callers retain any stronger native checks independently; local entry
+   * points derive this observation from the shared parser. Never a CLI/proposal assertion. */
   namespace: 'absent' | 'detent' | 'unknown'; tracked: boolean;
 };
 
@@ -333,6 +336,15 @@ type RestorationInput = Pick<Input, 'current' | 'namespace' | 'tracked'> & {
   previous: { ownedBlockHash: string; pin: ServerPin };
 };
 
+export type LocalCodexConfigInput = Omit<Input, 'namespace'>;
+export type LocalCodexConfigRestorationInput = Omit<RestorationInput, 'namespace'>;
+export type LocalCodexConfigArchiveInput = {
+  current: Buffer | null;
+  tracked: boolean;
+  archive: CheckoutCleanup;
+  paths: Pick<ServerPin, 'entrypoint' | 'registration'>;
+};
+
 /** Proposes an exact restoration. The trusted caller needs fresh consent for the returned diff. */
 export function planCodexConfigRestoration(input: RestorationInput): ConfigPlan {
   const { previous, ...observed } = input;
@@ -347,7 +359,9 @@ export function planCodexConfigFromArchive(input: Pick<Input, 'current' | 'names
 }): ConfigPlan {
   const { archive, paths, current, namespace, tracked } = input;
   return planOwnedConfigRestoration({ current, namespace, tracked,
-    ownership: { ownedBlockHash: archive.ownedBlockHash, pin: { node: archive.pin.nodeExecutable, ...paths } } });
+    ownership: { ownedBlockHash: archive.ownedBlockHash, pin: {
+      node: archive.pin.nodeExecutable, entrypoint: paths.entrypoint, registration: paths.registration,
+    } } });
 }
 
 // Shared byte proof only. Neither entry point turns ownership into approval or
@@ -398,6 +412,42 @@ function planOwnedConfigRestoration(input: Pick<Input, 'current' | 'namespace' |
   }
   if (!matchesOwnedBlock(restored)) return failure('restored block differs from its protected ownership proof');
   return result(current, text.slice(0, block.start) + restored + text.slice(block.end), restored);
+}
+
+function localSource(plan: ConfigPlan): LocalConfigPlan {
+  return { ...plan, source: 'local-file' };
+}
+
+function localNamespace(current: Buffer | null): ConfigFailure | Input['namespace'] {
+  const inspected = inspectConfig(current);
+  if ('kind' in inspected) return inspected;
+  return inspected.block === null ? 'absent' : 'detent';
+}
+
+/** Plans from the project file's exact bytes. Local provenance is not native
+ * proof, post-write verification, or authority to bypass protected history. */
+export function planLocalCodexConfig(input: LocalCodexConfigInput): LocalConfigPlan {
+  if (input.tracked) return localSource(failure('project Codex config is tracked', 'conflict'));
+  const namespace = localNamespace(input.current);
+  if (typeof namespace !== 'string') return localSource(namespace);
+  return localSource(planCodexConfig({ ...input, namespace }));
+}
+
+/** Proposes exact prior bytes for a caller that will obtain fresh consent. */
+export function planLocalCodexConfigRestoration(input: LocalCodexConfigRestorationInput): LocalConfigPlan {
+  if (input.tracked) return localSource(failure('project Codex config is tracked', 'conflict'));
+  const namespace = localNamespace(input.current);
+  if (typeof namespace !== 'string') return localSource(namespace);
+  return localSource(planCodexConfigRestoration({ ...input, namespace }));
+}
+
+/** Archive ownership is sufficient only to reconstruct and compare the exact
+ * prior fragment; it is not promoted to a verified receipt. */
+export function planLocalCodexConfigFromArchive(input: LocalCodexConfigArchiveInput): LocalConfigPlan {
+  if (input.tracked) return localSource(failure('project Codex config is tracked', 'conflict'));
+  const namespace = localNamespace(input.current);
+  if (typeof namespace !== 'string') return localSource(namespace);
+  return localSource(planCodexConfigFromArchive({ ...input, namespace }));
 }
 
 /** The caller must still check the actual Git index and effective check-ignore result. */
