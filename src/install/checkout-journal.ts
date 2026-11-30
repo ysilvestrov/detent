@@ -3,7 +3,7 @@ import { closeSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFi
 import { dirname, join } from 'node:path';
 import { checkedNativePath } from '../mcp/git-metadata.js';
 import { sha256 } from '../runtime/contract.js';
-import type { CheckoutStep, ProtectedRecord } from '../runtime/project-record.js';
+import { CURRENT_SETUP_POLICY, type CheckoutStep, type ProtectedRecord } from '../runtime/project-record.js';
 import type { ProjectWriter } from '../runtime/project-writer.js';
 
 export type CheckoutEdit = Omit<CheckoutStep, 'afterHash'> & { after: Buffer | null };
@@ -48,6 +48,9 @@ function inspectAttempt(writer: ProjectWriter, expected: number, root: string, e
   const record = writer.read();
   const intent = record?.checkoutIntent;
   if (!intent || intent.root !== root) return conflict('no current intent for this checkout');
+  const scope = record.scopes.find(item => item.version === intent.pin.version && item.digest === intent.pin.digest
+    && item.scopeHash === intent.scopeHash);
+  if (!scope || scope.setupPolicy !== CURRENT_SETUP_POLICY) throw new Error('unsupported current setup policy');
   if (intent.steps.length !== edits.length) return conflict('edit count does not match the current intent');
   const checkout = checkedNativePath(root, 'checkout root');
   const ancestors = new Map<string, Identity | null>();
