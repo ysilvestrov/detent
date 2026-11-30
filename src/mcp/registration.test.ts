@@ -70,6 +70,7 @@ function protectedFixture(layout: 'ordinary' | 'separate' = 'ordinary', setupPol
       root, pin: { ...identity, generation: '00000000-0000-4000-8000-000000000001', nodeExecutable: scope.nodeExecutable }, scopeHash,
       verifiedRevision: 1, revokedAt: null, transactionId: 'c'.repeat(64),
       ownedBlockHashes: { agents: null, claude: null, configIgnore: null, codexConfig: 'd'.repeat(64) }, approval: null,
+      ...(setupPolicy === 'local-config-v1' ? { verificationKind: 'local-file' as const } : {}),
     })),
   };
   const registrationPath = projectRegistrationPath(f.base, binding);

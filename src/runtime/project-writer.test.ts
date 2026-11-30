@@ -4,7 +4,7 @@ import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, 
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
-import { applyCheckoutJournal, verifyAndActivateCheckoutJournal, type CheckoutEdit } from '../install/checkout-journal.js';
+import { applyCheckoutJournal, verifyAndActivateCheckoutJournal, type CheckoutEdit, type LocalCheckoutTarget, type LocalCheckoutVerification } from '../install/checkout-journal.js';
 import type { ClaudeReviewResult } from '../mcp/claude.js';
 import { gitEnvironment, readAdmission, type ProtectedCapability } from '../mcp/registration.js';
 import type { PreparedReview } from '../mcp/input.js';
@@ -101,9 +101,12 @@ function checkout(root: string): { input: CheckoutIntentInput; edits: CheckoutEd
     edits: [{ subject: 'codexConfig', path, beforeHash, after }],
   };
 }
+function localVerification(target: LocalCheckoutTarget): LocalCheckoutVerification {
+  return { kind: 'local-file', root: target.root, transactionId: target.transactionId, configHash: target.configHash };
+}
 function complete(w: ProjectWriter, expected: number, root: string, edits: readonly CheckoutEdit[]) {
-  const applied = applyCheckoutJournal(w, expected, root, edits, () => true);
-  return verifyAndActivateCheckoutJournal(w, applied.revision, root, edits, async () => true);
+  const applied = applyCheckoutJournal(w, expected, root, edits, target => localVerification(target));
+  return verifyAndActivateCheckoutJournal(w, applied.revision, root, edits, async target => localVerification(target));
 }
 function install(w: ProjectWriter, expected: number | null, root: string, capability: ProtectedCapability, scope: Scope, consent?: ConsentReceipt) {
   const { input, edits } = checkout(root);
@@ -152,6 +155,7 @@ describe('project writer transitions', () => {
     const before = Buffer.from(JSON.stringify(record));
     writeFileSync(f.path, before);
     await expect(withProjectWriter(f.dataRoot, f.binding, w => w.activate(2, f.mainRoot, {
+      kind: 'local-file',
       transactionId: intent.id,
       assertCheckoutCurrent: () => { throw new Error('retired intent reached publication'); },
     }))).rejects.toThrow(/setup policy/i);
@@ -190,6 +194,7 @@ describe('project writer transitions', () => {
       const activated = await complete(w, pending.revision, f.mainRoot, edits);
       expect(activated.checkoutReceipts).toEqual([{
         ...oldReceipt, transactionId: pending.checkoutIntent!.id, scopeHash: pending.scopes[0]!.scopeHash, verifiedRevision: 8, revokedAt: 4,
+        verificationKind: 'local-file',
       }]);
       expect(activated.scopes[0]!.setupPolicy).toBe('local-config-v1');
       expect(activated.scopes[0]!.scopeHash).not.toBe(oldReceipt.scopeHash);
@@ -338,6 +343,34 @@ describe('project writer transitions', () => {
       expect(cleaned.revokedAt).toBe(4);
       expect(w.cleaned(5, f.mainRoot)).toEqual(cleaned);
       expect(() => w.cleaned(4, f.mainRoot)).toThrow(/conflict.*revision/i);
+    });
+  });
+
+  test('requires local-file proof for a new activation and persists its provenance', async () => {
+    const f = fixture();
+    await transact(f, w => {
+      const { input } = checkout(f.mainRoot);
+      const pending = w.prepare(null, f.mainRoot, f.capability, f.scope, interactiveConsent, input);
+      const written = w.checkpoint(pending.revision, f.mainRoot, 1);
+      const assertion = { transactionId: pending.checkoutIntent!.id, assertCheckoutCurrent() {} };
+
+      expect(() => w.activate(written.revision, f.mainRoot, assertion as never)).toThrow(/local-file|verification kind/i);
+      expect(() => w.activate(written.revision, f.mainRoot, { ...assertion, kind: 'native-config' } as never)).toThrow(/local-file|verification kind/i);
+      expect(w.read()).toMatchObject({ revision: 2, worktrees: [{ state: 'pending' }], checkoutReceipts: [], checkoutIntent: { completed: 1 } });
+
+      const activated = w.activate(written.revision, f.mainRoot, { ...assertion, kind: 'local-file' });
+      expect(activated.checkoutReceipts).toEqual([{
+        root: f.mainRoot,
+        pin: pending.checkoutIntent!.pin,
+        scopeHash: pending.checkoutIntent!.scopeHash,
+        verifiedRevision: 3,
+        revokedAt: null,
+        transactionId: pending.checkoutIntent!.id,
+        ownedBlockHashes: pending.checkoutIntent!.ownedBlockHashes,
+        approval: interactiveConsent,
+        verificationKind: 'local-file',
+      }]);
+      expect(w.activate(3, f.mainRoot)).toEqual(activated);
     });
   });
 

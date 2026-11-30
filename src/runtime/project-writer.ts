@@ -10,7 +10,7 @@ export interface ProjectWriter {
   assertCurrent(expected: number | null): void;
   prepare(expected: number | null, root: string, capability: ProtectedCapability, scope: Scope, freshConsent?: ConsentReceipt, checkout?: CheckoutIntentInput): ProtectedRecord;
   checkpoint(expected: number, root: string, step: number, assertCheckoutCurrent?: () => void): ProtectedRecord;
-  activate(expected: number, root: string, verified?: { transactionId: string; assertCheckoutCurrent(): void }): ProtectedRecord;
+  activate(expected: number, root: string, verified?: { kind: 'local-file'; transactionId: string; assertCheckoutCurrent(): void }): ProtectedRecord;
   revoke(expected: number): ProtectedRecord;
   cleaned(expected: number, root: string): ProtectedRecord;
 }
@@ -283,9 +283,11 @@ function writerFor(dataRoot: string, binding: ProjectBinding, lease: WriterLease
       }
       const intentScope = next.scopes.find(item => samePin(item, intent.pin) && item.scopeHash === intent.scopeHash);
       if (!intentScope || intentScope.setupPolicy !== CURRENT_SETUP_POLICY) throw new Error('unsupported current setup policy');
+      if (verified.kind !== 'local-file') return conflict('activation requires local-file verification kind');
       const receipt: CheckoutReceipt = {
         root, pin: intent.pin, scopeHash: intent.scopeHash, verifiedRevision: nextRevision(snapshot), revokedAt: intent.revokedAt,
         transactionId: intent.id, ownedBlockHashes: intent.ownedBlockHashes, approval: intent.approval,
+        verificationKind: verified.kind,
       };
       next.checkoutReceipts = next.checkoutReceipts.filter(item => item.root !== root);
       next.checkoutReceipts.push(receipt);
