@@ -5,11 +5,16 @@ import { homedir } from 'node:os';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { crossReview, USAGE as CROSS_REVIEW_USAGE } from './commands/cross-review.js';
-import { install, USAGE as INSTALL_USAGE, type InstallConsentPresentation } from './commands/install.js';
+import { inspectInstalledDelivery, install, USAGE as INSTALL_USAGE, type InstallConsentPresentation } from './commands/install.js';
+import { doctorLocalPermissions, type DoctorStaticSupportInput } from './commands/doctor.js';
+import { revokeLocalPermissions } from './commands/permissions.js';
+import { doctorCommand, DOCTOR_USAGE, permissionsCommand, PERMISSIONS_USAGE } from './commands/local-state.js';
 import { mcp, USAGE as MCP_USAGE } from './commands/mcp.js';
 import { prReview, USAGE as PR_REVIEW_USAGE } from './commands/pr-review.js';
 import { TIMEOUT_MS } from './review/cli-runner.js';
 import { parseInstallArgs, type InstallHost } from './install/args.js';
+import { locateLocalProjectState } from './install/local-project-state.js';
+import { findInstalledDeliveryRoot } from './commands/local-state.js';
 
 const USAGE = `Usage: npx -y @ysilvestrov/detent <command>
 
@@ -20,6 +25,10 @@ Commands:
                  ${PR_REVIEW_USAGE.replace('Usage: ', '')}
   install        copy the skills and the constitution block into the project
                  ${INSTALL_USAGE.replace('Usage: ', '')}
+  doctor         inspect local project readiness
+                 ${DOCTOR_USAGE.replace('Usage: ', '')}
+  permissions    manage local project permission
+                 ${PERMISSIONS_USAGE.replace('Usage: ', '')}
   mcp            run the project-bound local MCP server
                  ${MCP_USAGE.replace('Usage: ', '')}
 
@@ -30,7 +39,23 @@ const HELP_BY_COMMAND: Readonly<Record<string, string>> = {
   'cross-review': CROSS_REVIEW_USAGE,
   'pr-review': PR_REVIEW_USAGE,
   install: INSTALL_USAGE,
+  doctor: DOCTOR_USAGE,
+  permissions: PERMISSIONS_USAGE,
   mcp: MCP_USAGE,
+};
+
+const LOCAL_STATE_DEPS = {
+  locate: locateLocalProjectState,
+  doctor: (state: Extract<ReturnType<typeof locateLocalProjectState>, { status: 'found' }>, selectedHosts: readonly InstallHost[]) =>
+    doctorLocalPermissions({ dataRoot: state.dataRoot, binding: state.binding, root: state.root, selectedHosts,
+      checkDelivery: async (root: string) => inspectInstalledDelivery(root, homedir()),
+      checkStaticSupport: async (_input: DoctorStaticSupportInput) => ({ supported: false,
+        reason: 'static support verification is unavailable in this CLI route; compatibility is unknown' }),
+    }),
+  revoke: (state: Extract<ReturnType<typeof locateLocalProjectState>, { status: 'found' }>) =>
+    revokeLocalPermissions({ dataRoot: state.dataRoot, binding: state.binding }),
+  findDeliveryRoot: findInstalledDeliveryRoot,
+  inspectDelivery: async (root: string) => inspectInstalledDelivery(root, homedir()),
 };
 
 function version(): string {
@@ -108,6 +133,14 @@ function main(argv: readonly string[]): number | Promise<number> {
       out: (line) => process.stdout.write(`${line}\n`),
       err: (line) => process.stderr.write(`${line}\n`),
     });
+  }
+  if (command === 'doctor') {
+    return doctorCommand(rest, { cwd: process.cwd(),
+      out: line => process.stdout.write(`${line}\n`), err: line => process.stderr.write(`${line}\n`), }, LOCAL_STATE_DEPS);
+  }
+  if (command === 'permissions') {
+    return permissionsCommand(rest, { cwd: process.cwd(),
+      out: line => process.stdout.write(`${line}\n`), err: line => process.stderr.write(`${line}\n`), }, LOCAL_STATE_DEPS);
   }
   if (command === 'mcp') {
     return mcp(rest, {
