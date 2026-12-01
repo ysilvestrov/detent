@@ -159,3 +159,31 @@ export function matchesPermissionProposal(saved: Buffer, expectedHash: string, c
     && sha256(saved) === expectedHash && sha256(current.bytes) === current.sha256
     && current.sha256 === expectedHash && saved.equals(current.bytes);
 }
+
+/**
+ * Extract the sole value an apply invocation may reuse from a saved proposal.
+ * This is intentionally not a proposal deserializer: the caller must rebuild
+ * the complete proposal from current state and compare its bytes before use.
+ */
+export function permissionProposalGenerationHint(bytes: Buffer, expectedHash: string): string | null {
+  if (!Buffer.isBuffer(bytes) || bytes.length > 1024 * 1024) return null;
+  if (!HASH.test(expectedHash) || sha256(bytes) !== expectedHash) return null;
+
+  let value: unknown;
+  try {
+    value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+  } catch {
+    return null;
+  }
+  if (typeof value !== 'object' || value === null || Array.isArray(value)
+    || !Object.hasOwn(value, 'schemaVersion') || (value as Record<string, unknown>).schemaVersion !== 1
+    || !Object.hasOwn(value, 'packagePin')) return null;
+  const packagePin = (value as Record<string, unknown>).packagePin;
+  if (typeof packagePin !== 'object' || packagePin === null || Array.isArray(packagePin)
+    || !Object.hasOwn(packagePin, 'generationPlan')) return null;
+  const generationPlan = (packagePin as Record<string, unknown>).generationPlan;
+  if (typeof generationPlan !== 'object' || generationPlan === null || Array.isArray(generationPlan)
+    || !Object.hasOwn(generationPlan, 'generation')) return null;
+  const generation = (generationPlan as Record<string, unknown>).generation;
+  return typeof generation === 'string' && UUID_V4.test(generation) ? generation : null;
+}
