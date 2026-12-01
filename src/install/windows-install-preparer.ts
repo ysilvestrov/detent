@@ -4,7 +4,7 @@ import { createLocalPermissionPreparer, deriveLocalPermissionPin, type LocalPerm
 import { checkWindowsWorkspaceSupport } from './windows-profile-support.js';
 import { discoverWindowsRuntime } from './windows-runtime-discovery.js';
 import type { ProtectedCapability } from '../mcp/registration.js';
-import { scopeHashFor, type Scope } from '../runtime/project-record.js';
+import { checkoutWasRevoked, scopeHashFor, type Scope } from '../runtime/project-record.js';
 import { snapshotPackage } from '../runtime/contract.js';
 import { join, dirname } from 'node:path';
 import { lstatSync, mkdirSync, realpathSync } from 'node:fs';
@@ -124,10 +124,11 @@ export async function prepareWindowsInstallFromHost(context: InstallPermissionCo
       const scopeHash = scopeHashFor(binding, capability, scope);
       const savedScope = record.scopes.find(item => item.scopeHash === scopeHash
         && item.version === capability.version && item.digest === capability.digest);
-      if (intent.root !== checked.root || intent.previousPin !== null || intent.previousReceiptHash !== null) {
-        refuse('only the exact current initial checkout intent can be resumed');
-      }
-      if (!record.enabled || record.cleanupPending.includes(checked.root) || intent.revokedAt !== null
+      const freshDirectApproval = intent.approval?.source === 'interactive-user'
+        && intent.startedRevision > (record.revokedAt ?? 0);
+      const checkoutRevoked = checkoutWasRevoked(record, checked.root);
+      if (intent.root !== checked.root) refuse('only the exact current checkout intent can be resumed');
+      if (!record.enabled || record.cleanupPending.includes(checked.root) || (checkoutRevoked && !freshDirectApproval)
         || intent.scopeHash !== scopeHash || savedScope?.setupPolicy !== scope.setupPolicy
         || savedScope.nodeExecutable !== scope.nodeExecutable
         || intent.pin.version !== capability.version || intent.pin.digest !== capability.digest
@@ -164,7 +165,7 @@ export async function prepareWindowsInstallFromHost(context: InstallPermissionCo
       };
       const published = { generation: intent.pin.generation, directory };
       const fresh = await recoveryEnvironment.refresh(record, published);
-      const seed = rebuildPendingPermissionProposal({ ...fresh, intent, binding, capability, scope, pin, generationPlan,
+      const seed = rebuildPendingPermissionProposal({ ...fresh, intent, record: current, binding, capability, scope, pin, generationPlan,
         expectedRevision: record.revision, options: recoveryOptions });
       if (!seed.ok) return refuse(seed.reason);
       await checkSupport({ generationPlan, pin, phase: 'after' });

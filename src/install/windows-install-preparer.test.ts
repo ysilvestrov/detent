@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
-import { existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, realpathSync, rmdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { InstallPermissionContext } from '../commands/install.js';
@@ -11,7 +11,7 @@ const mocks = vi.hoisted(() => ({
   recover: vi.fn(), rebuildRecovery: vi.fn(), verifyGeneration: vi.fn(),
   environment: undefined as LocalPermissionAssemblyEnvironment | undefined,
 }));
-vi.mock('../runtime/project-record.js', () => ({ scopeHashFor: () => 'scope-hash' }));
+vi.mock('../runtime/project-record.js', async importOriginal => ({ ...(await importOriginal()), scopeHashFor: () => 'scope-hash' }));
 vi.mock('../runtime/store.js', () => ({ verifyProtectedGeneration: mocks.verifyGeneration }));
 vi.mock('./local-permission-recovery-assembly.js', () => ({ recoverAssembledPendingLocalPermission: mocks.recover }));
 vi.mock('./local-permission-recovery-plan.js', () => ({ rebuildPendingPermissionProposal: mocks.rebuildRecovery }));
@@ -52,7 +52,7 @@ beforeEach(() => {
   mocks.observe.mockReturnValue({ plan: { ok: true }, before: {}, tracked: false });
   mocks.support.mockReturnValue({ kind: 'candidate-verified' });
 });
-afterEach(() => rmSync(root, { recursive: true, force: true }));
+afterEach(() => rmdirSync(root));
 
 async function prepare() {
   await prepareWindowsInstallFromHost(context, { home: root, packageRoot: root, knownTempRoots: [] });
@@ -93,7 +93,7 @@ describe('Windows host permission preparation', () => {
     const intent = { id: 'intent', root, previousPin: null, previousReceiptHash: null, revokedAt: null,
       scopeHash: 'scope-hash', pin: { version: '1.0.0', digest: 'digest', nodeExecutable: 'node.exe', generation: 'generation' },
       steps: [{ path: '.codex/config.toml' }] };
-    const record = { checkoutIntent: intent, revision: 3, enabled: true, cleanupPending: [],
+    const record = { checkoutIntent: intent, revision: 3, enabled: true, revokedAt: null, cleanupPending: [], checkoutReceipts: [], checkoutCleanup: [],
       scopes: [{ scopeHash: 'scope-hash', version: '1.0.0', digest: 'digest', setupPolicy: 'local-config-v1', nodeExecutable: 'node.exe' }],
       worktrees: [{ root, state: 'pending', version: '1.0.0', digest: 'digest' }] };
     mocks.readRecord.mockReturnValue({ record });
@@ -111,13 +111,34 @@ describe('Windows host permission preparation', () => {
       { generation: 'generation', directory: 'published-generation' });
   });
 
-  test('refuses restoration intents instead of automatically resuming them', async () => {
-    mocks.readRecord.mockReturnValue({ record: { checkoutIntent: { root, previousPin: {} }, scopes: [] } });
+  test('keeps unsupported pending history behind the guarded callback', async () => {
+    mocks.readRecord.mockReturnValue({ record: { checkoutIntent: { root, previousPin: {} }, scopes: [], revokedAt: null,
+      cleanupPending: [], checkoutReceipts: [], checkoutCleanup: [] } });
     const result = await prepareWindowsInstallFromHost(context, { home: root, packageRoot: root, knownTempRoots: [] });
     expect(result.decision).toBe('recover');
     if (result.decision !== 'recover') throw new Error('expected guarded recovery');
-    await expect(result.run()).rejects.toThrow('only the exact current initial checkout intent');
+    await expect(result.run()).rejects.toThrow('protected intent does not match the current runtime, policy and scope');
     expect(mocks.recover).not.toHaveBeenCalled();
+  });
+
+  test('allows a revoked pending intent only with fresh interactive approval', async () => {
+    mocks.exec.mockResolvedValue(Buffer.alloc(0));
+    const intent = { id: 'revoked-intent', root, previousPin: null, previousReceiptHash: null, revokedAt: 8,
+      startedRevision: 9, approval: { source: 'interactive-user', operatorAssumption: ':workspace' }, scopeHash: 'scope-hash',
+      pin: { version: '1.0.0', digest: 'digest', nodeExecutable: 'node.exe', generation: 'generation' }, steps: [{ path: '.codex/config.toml' }] };
+    const record = { checkoutIntent: intent, revision: 9, enabled: true, revokedAt: 8, cleanupPending: [], checkoutReceipts: [{ root, verifiedRevision: 8 }], checkoutCleanup: [],
+      scopes: [{ scopeHash: 'scope-hash', version: '1.0.0', digest: 'digest', setupPolicy: 'local-config-v1', nodeExecutable: 'node.exe' }],
+      worktrees: [{ root, state: 'pending', version: '1.0.0', digest: 'digest' }] };
+    mocks.readRecord.mockReturnValue({ record });
+    mocks.observe.mockReturnValue({ plan: { ok: true }, before: { '.codex/config.toml': null } });
+    mocks.verifyGeneration.mockReturnValue('published-generation');
+    mocks.rebuildRecovery.mockReturnValue({ ok: true });
+    mocks.recover.mockResolvedValue({ status: 'recovered' });
+    const result = await prepareWindowsInstallFromHost(context, { home: root, packageRoot: root, knownTempRoots: [] });
+    expect(result.decision).toBe('recover');
+    if (result.decision !== 'recover') throw new Error('expected guarded recovery');
+    await result.run();
+    expect(mocks.recover).toHaveBeenCalled();
   });
 
   test('keeps changed pending state behind the guarded recovery callback', async () => {
