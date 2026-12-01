@@ -4,11 +4,17 @@
 import { describe, test, expect } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { install, USAGE, type InstallIo } from './install.js';
+import { makeContract, sha256 } from '../runtime/contract.js';
+import { planProtectedGeneration } from '../runtime/store.js';
+import { projectIdFor } from '../runtime/project-record.js';
+import type { ProtectedCapability } from '../mcp/registration.js';
+import type { CheckoutEdit } from '../install/checkout-journal.js';
+import { planConfigIgnore, planLocalCodexConfig } from '../install/codex-config.js';
 
 const E2E_TIMEOUT = 60_000;
 
@@ -96,10 +102,10 @@ function setup() {
 
   let out: string[] = [];
   let err: string[] = [];
-  const run = (argv: string[], cwd = repo, chooseHosts?: InstallIo['chooseHosts']) => {
+  const run = (argv: string[], cwd = repo, chooseHosts?: InstallIo['chooseHosts'], extra: Partial<InstallIo> = {}) => {
     out = [];
     err = [];
-    return install(argv, { cwd, env, home, chooseHosts, out: (l) => out.push(l), err: (l) => err.push(l) });
+    return install(argv, { cwd, env, home, chooseHosts, ...extra, out: (l) => out.push(l), err: (l) => err.push(l) });
   };
   const put = (dir: string, path: string, text: string) => {
     const file = join(dir, ...path.split('/'));
@@ -579,6 +585,106 @@ describe('install: explicit hosts and incomplete Codex setup', () => {
     expect(s.out()).toEqual([USAGE]);
     expect(await s.run(['--dry-run'], s.repo, choose)).toBe(0);
     expect(s.tree()).toEqual([]);
+  }, E2E_TIMEOUT);
+  test('a permission assembly with delivery bytes that differ from the approved plan fails closed', async () => {
+    const s = setup();
+    let consentCalls = 0;
+    const status = await s.run(['--agents', '--hosts', 'codex-cli'], s.repo, undefined, {
+      prepareLocalPermission: async context => ({
+        input: { dataRoot: s.home, snapshot: {} as never, proposal: { edits: [] } as never },
+        deps: {} as never,
+      }),
+      chooseConsent: async () => { consentCalls++; return true; },
+    });
+    expect(status).toBe(6);
+    expect(consentCalls).toBe(0);
+    expect(s.tree()).toEqual([...AGENTS_SKILLS, '.detent/manifest.json', '.gitignore', 'AGENTS.md', 'detent.json']);
+    expect(s.out().join('\n')).toContain('permission proposal checkout root differs from the selected checkout');
+  }, E2E_TIMEOUT);
+  test('direct ask displays and commits exact delivery plus local Codex config in the fixture checkout', async () => {
+    const s = setup();
+    s.putRepo('.codex/config.toml', 'unrelated = "keep-secret-value"\n');
+    const dataRootBase = realpathSync.native(mkdtempSync(join(tmpdir(), 'detent-install-protected-')));
+    const dataRoot = join(dataRootBase, 'protected');
+    const gitCommonDir = realpathSync.native(join(s.repo, '.git'));
+    const gitIdentity = lstatSync(gitCommonDir, { bigint: true });
+    const binding = {
+      mainRoot: realpathSync.native(s.repo), gitCommonDir,
+      gitCommonIdentity: { dev: String(gitIdentity.dev), ino: String(gitIdentity.ino) },
+      gitExecutable: process.execPath,
+    };
+    const contents = {
+      'package.json': Buffer.from(JSON.stringify({ name: '@ysilvestrov/detent', version: VERSION })),
+      'dist/cli.js': Buffer.from('export const fixture = true;\n'),
+    };
+    const snapshot = { contents, contract: makeContract(VERSION, contents) };
+    const capability: ProtectedCapability = {
+      version: VERSION, digest: snapshot.contract.digest,
+      reviewers: [{ provider: 'anthropic', id: 'claude', executable: process.execPath, model: 'claude-haiku-5-5' }],
+    };
+    const scope = { consumerScope: 'codex-local-project' as const, setupPolicy: 'local-config-v1' as const, nodeExecutable: process.execPath };
+    let captured: ReturnType<typeof planProtectedGeneration>;
+    let proposal: import('../install/permission-proposal.js').PermissionProposalInput;
+    let displayed: readonly string[] = [];
+    const status = await s.run(['--agents', '--hosts', 'codex-cli'], s.repo, undefined, {
+      prepareLocalPermission: async context => {
+        captured = planProtectedGeneration(dataRoot, snapshot.contract);
+        const registration = join(dataRoot, 'projects', projectIdFor(binding), 'registration.json');
+        const pin = { node: process.execPath,
+          entrypoint: join(dataRoot, 'packages', VERSION, snapshot.contract.digest, captured.generation, 'dist', 'cli.js'), registration };
+        const currentConfig = context.before['.codex/config.toml'] ?? null;
+        const plannedConfig = planLocalCodexConfig({ mode: 'setup', current: currentConfig, pin, ownedBlockHash: null, history: null, tracked: false });
+        if (plannedConfig.kind !== 'change' || plannedConfig.after === null || plannedConfig.ownedBlockHash === null) throw new Error('fixture config planner failed');
+        const ignoreAction = context.plan.actions.find(action => action.path === '.gitignore');
+        const ignoreBefore = context.before['.gitignore'] ?? null;
+        const ignoreBase = ignoreAction?.kind === 'create' || ignoreAction?.kind === 'update'
+          ? Buffer.from(ignoreAction.content) : ignoreBefore;
+        const ignorePlan = planConfigIgnore(ignoreBase);
+        if (ignorePlan.kind !== 'change' || ignorePlan.after === null) throw new Error('fixture ignore planner failed');
+        const edits: CheckoutEdit[] = context.plan.actions.flatMap(action => {
+          if (action.kind !== 'create' && action.kind !== 'update') return [];
+          if (action.path === '.gitignore') return [];
+          const before = context.before[action.path] ?? null;
+          return [{ subject: action.subject, path: action.path, beforeHash: before === null ? null : sha256(before), after: Buffer.from(action.content) }];
+        });
+        edits.push({ subject: 'gitignore', path: '.gitignore', beforeHash: ignoreBefore === null ? null : sha256(ignoreBefore), after: ignorePlan.after });
+        edits.push({ subject: 'codexConfig', path: '.codex/config.toml', beforeHash: currentConfig === null ? null : sha256(currentConfig), after: plannedConfig.after });
+        const observed = Object.entries(context.before).map(([path, bytes]) => ({ path, sha256: bytes === null ? null : sha256(bytes) }));
+        observed.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+        proposal = {
+          binding, root: realpathSync.native(s.repo), expectedRevision: null, capability, scope,
+          generationPlan: captured,
+          pin,
+          ownedBlockHashes: { agents: null, claude: null, configIgnore: ignorePlan.ownedBlockHash, codexConfig: plannedConfig.ownedBlockHash },
+          edits, observed,
+          options: { targets: ['agents'], hosts: ['codex-cli'], superpowers: null },
+        };
+        return {
+          input: { dataRoot, snapshot, proposal },
+          deps: {
+            prepareDataRoot: () => { mkdirSync(dataRoot, { recursive: true }); },
+            rebuildUnderProjectLock: async () => ({ status: 'fresh' as const, proposal }),
+            // This wiring fixture uses a typed local-file verifier result. The actual checkout
+            // verifier is exercised independently in local-verification.test.ts.
+            verifyLocal: async request => ({ kind: 'local-file', root: request.target.root,
+              transactionId: request.target.transactionId, configHash: request.target.configHash }),
+          },
+        };
+      },
+      chooseConsent: async request => {
+        displayed = request.details;
+        expect(request.sha256).toMatch(/^[a-f0-9]{64}$/);
+        return true;
+      },
+    });
+    expect(status, s.out().join('\n')).toBe(0);
+    expect(displayed.join('\n')).toContain('scope: codex-local-project; checkout:');
+    expect(displayed.join('\n')).toContain('policy: local-config-v1');
+    expect(displayed.join('\n')).toContain('edit .agents/skills/detent-cross-review/SKILL.md:');
+    expect(displayed.join('\n')).toContain('edit .codex/config.toml:');
+    expect(displayed.join('\n')).not.toContain('keep-secret-value');
+    expect(s.read('.codex/config.toml')).toContain('approval_mode = "approve"');
+    expect(s.out().join('\n')).toContain('start a new client session');
   }, E2E_TIMEOUT);
   test.each([['--hosts', 'claude'], ['--hosts', 'agy,'], ['--permissions', 'no'], ['--permissions', 'apply']])('usage fails before Git and writes: %j', async (...args) => {
     const s = setup();

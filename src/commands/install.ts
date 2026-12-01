@@ -2,17 +2,22 @@
 // project and `home`, plans everything first (src/install/plan.ts), and writes only when the
 // plan has no conflict: exit 4 means nothing at all was written. Nothing is ever deleted.
 import { spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { constants, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { INSTALL_HOSTS, TARGETS, parseInstallArgs, type InstallHost, type InstallOptions, type Target } from '../install/args.js';
 import { MANIFEST_PATH } from '../install/manifest.js';
 import { DETENT_JSON_PATH, GITIGNORE_PATH, planInstall, plannedPaths, type Action } from '../install/plan.js';
 import { detectSuperpowers, detentPluginEnabled, type SuperpowersFinding } from '../install/superpowers.js';
+import { runLocalPermissionTransaction, type LocalPermissionTransactionDeps, type LocalPermissionTransactionInput, type PermissionConsentRequest } from '../install/local-permissions.js';
+import { buildPermissionProposal, matchesPermissionProposal, permissionProposalGenerationHint } from '../install/permission-proposal.js';
+import { planConfigIgnore } from '../install/codex-config.js';
+import { sha256 } from '../runtime/contract.js';
 
 export const EXIT = { ok: 0, usage: 2, conflict: 4, incomplete: 6 } as const;
 
 export const USAGE = 'Usage: npx -y @ysilvestrov/detent install [--claude] [--agents] [--dry-run] [--superpowers yes|no] [--hosts codex-cli,codex-desktop,agy] [--permissions ask|apply|skip] [--proposal <path> --expect-hash <64 lowercase hex>]';
+const AGY_MANUAL = 'agy: manual host setup. Use npx -y @ysilvestrov/detent cross-review --author <id>. Use --author agy on Gemini or --author claude on Claude. Handle any host approval manually for that exact invocation.';
 
 type Env = Readonly<Record<string, string | undefined>>;
 
@@ -23,6 +28,137 @@ export interface InstallIo {
   out: (line: string) => void; // the plan and the findings
   err: (line: string) => void; // conflicts, warnings and errors
   chooseHosts?: () => Promise<readonly InstallHost[] | null>;
+  /** Internal validated installer assembly hook. Production discovery remains fail closed until available. */
+  prepareLocalPermission?: (context: InstallPermissionContext) => Promise<{
+    input: LocalPermissionTransactionInput;
+    deps: Omit<LocalPermissionTransactionDeps, 'authorize'>;
+  }>;
+  chooseConsent?: (request: InstallConsentPresentation) => Promise<boolean>;
+}
+
+export type InstallPermissionContext = Readonly<{
+  root: string; opts: InstallOptions; hosts: readonly InstallHost[];
+  plan: Extract<ReturnType<typeof planInstall>, { ok: true }>;
+  before: Readonly<Record<string, Buffer | null>>;
+  applyProposal?: Readonly<{ bytes: Buffer; sha256: string; generationHint: string }>;
+}>;
+export type InstallConsentPresentation = Readonly<PermissionConsentRequest & {
+  details: readonly string[];
+}>;
+
+function validateDeliveryBaselines(context: InstallPermissionContext, input: LocalPermissionTransactionInput): void {
+  if (input.proposal.root !== realpathSync.native(context.root)) throw new Error('permission proposal checkout root differs from the selected checkout');
+  const edits = new Map(input.proposal.edits.map(edit => [edit.path, edit]));
+  const observed = new Map(input.proposal.observed.map(entry => [entry.path, entry.sha256]));
+  if (observed.size !== contextKeys(context).length
+    || contextKeys(context).some(path => !observed.has(path)
+      || observed.get(path) !== (context.before[path] === null ? null : sha256(context.before[path] as Buffer)))) {
+    throw new Error('permission proposal does not contain every exact observed checkout baseline');
+  }
+  for (const edit of input.proposal.edits) {
+    const before = context.before[edit.path];
+    if (before === undefined || edit.beforeHash !== (before === null ? null : sha256(before))) {
+      throw new Error(`permission edit does not match exact captured before bytes: ${edit.path}`);
+    }
+  }
+  const ignore = context.plan.actions.find(action => action.path === GITIGNORE_PATH);
+  const ignoreBaseline = context.before[GITIGNORE_PATH] ?? null;
+  const ignoreInput = ignore?.kind === 'create' || ignore?.kind === 'update'
+    ? Buffer.from(ignore.content, 'utf8') : ignoreBaseline;
+  const ignorePlan = planConfigIgnore(ignoreInput);
+  if (!('after' in ignorePlan)) throw new Error(`Codex ignore planning failed: ${ignorePlan.reason}`);
+  const ignoreEdit = edits.get(GITIGNORE_PATH);
+  const expectedIgnore = ignorePlan.after;
+  const ignoreChanged = expectedIgnore === null ? ignoreBaseline !== null : ignoreBaseline === null || !expectedIgnore.equals(ignoreBaseline);
+  if (ignoreChanged && (expectedIgnore === null || !ignoreEdit || ignoreEdit.beforeHash !== (ignoreBaseline === null ? null : sha256(ignoreBaseline))
+    || ignoreEdit.after === null || !ignoreEdit.after.equals(expectedIgnore))) {
+    throw new Error('permission proposal does not match the composed Detent and Codex ignore bytes');
+  }
+  if (!ignoreChanged && ignoreEdit !== undefined) throw new Error('permission proposal includes an unnecessary ignore edit');
+  for (const action of context.plan.actions) {
+    if (action.kind !== 'create' && action.kind !== 'update') continue;
+    if (action.path === GITIGNORE_PATH) continue;
+    const edit = edits.get(action.path);
+    const before = context.before[action.path] ?? null;
+    if (!edit || edit.beforeHash !== (before === null ? null : sha256(before))
+      || edit.after === null || !edit.after.equals(Buffer.from(action.content, 'utf8'))) {
+      throw new Error(`permission proposal does not match planned delivery bytes: ${action.path}`);
+    }
+  }
+}
+
+function contextKeys(context: InstallPermissionContext): string[] { return Object.keys(context.before).sort(); }
+
+function displayText(bytes: Buffer | null | undefined): string {
+  if (bytes === null || bytes === undefined) return '(absent)';
+  return bytes.toString('utf8').replace(/\r\n/g, '\n').replace(/\r/g, '\\r').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/gu,
+    character => `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`);
+}
+
+function displayEdit(edit: LocalPermissionTransactionInput['proposal']['edits'][number], beforeImages: Readonly<Record<string, Buffer | null>>): string {
+  const before = beforeImages[edit.path] ?? null;
+  const beforeLines = before === null ? [] : before.toString('utf8').replace(/\r\n/g, '\n').split(/(?<=\n)/u);
+  const afterLines = edit.after === null ? [] : edit.after.toString('utf8').replace(/\r\n/g, '\n').split(/(?<=\n)/u);
+  let prefix = 0;
+  while (prefix < beforeLines.length && prefix < afterLines.length && beforeLines[prefix] === afterLines[prefix]) prefix++;
+  let suffix = 0;
+  while (suffix < beforeLines.length - prefix && suffix < afterLines.length - prefix
+    && beforeLines[beforeLines.length - 1 - suffix] === afterLines[afterLines.length - 1 - suffix]) suffix++;
+  const oldChanged = beforeLines.slice(prefix, beforeLines.length - suffix);
+  const newChanged = afterLines.slice(prefix, afterLines.length - suffix);
+  const oldHash = edit.beforeHash ?? 'absent';
+  const newHash = edit.after === null ? 'absent' : sha256(edit.after);
+  return [
+    `edit ${edit.path}: before sha256 ${oldHash}; after sha256 ${newHash}`,
+    ...oldChanged.map(line => `-${displayText(Buffer.from(line)).replace(/\n$/, '')}`),
+    ...newChanged.map(line => `+${displayText(Buffer.from(line)).replace(/\n$/, '')}`),
+  ].join('\n');
+}
+
+function readApplyProposal(path: string, cwd: string, expectedHash: string): { bytes: Buffer; sha256: string; generationHint: string } {
+  const file = resolve(cwd, path);
+  const before = lstatSync(file, { bigint: true });
+  if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1n) throw new Error('proposal must be a regular, unlinked file');
+  if (before.size > 1024n * 1024n) throw new Error('proposal exceeds the 1 MiB limit');
+  const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  let bytes: Buffer;
+  try {
+    const opened = fstatSync(fd, { bigint: true });
+    if (!opened.isFile() || opened.nlink !== 1n || opened.dev !== before.dev || opened.ino !== before.ino
+      || opened.size !== before.size || opened.size > 1024n * 1024n) throw new Error('proposal changed while being opened');
+    bytes = Buffer.alloc(Number(opened.size));
+    let offset = 0;
+    while (offset < bytes.length) {
+      const read = readSync(fd, bytes, offset, bytes.length - offset, offset);
+      if (read === 0) throw new Error('proposal ended while being read');
+      offset += read;
+    }
+    const after = fstatSync(fd, { bigint: true });
+    const pathAfter = lstatSync(file, { bigint: true });
+    if (opened.dev !== after.dev || opened.ino !== after.ino || opened.size !== after.size || opened.mtimeNs !== after.mtimeNs
+      || pathAfter.isSymbolicLink() || opened.dev !== pathAfter.dev || opened.ino !== pathAfter.ino) {
+      throw new Error('proposal changed while being read');
+    }
+  } finally { closeSync(fd); }
+  const generationHint = permissionProposalGenerationHint(bytes, expectedHash);
+  if (generationHint === null) throw new Error('proposal hash or generation hint is invalid');
+  return { bytes, sha256: expectedHash, generationHint };
+}
+
+function consentDetails(input: LocalPermissionTransactionInput, beforeImages: Readonly<Record<string, Buffer | null>>): string[] {
+  const { capability, scope, generationPlan, options } = input.proposal;
+  return [
+    `scope: ${scope.consumerScope}; checkout: ${input.proposal.root}; repository binding: ${input.proposal.binding.gitCommonDir}; policy: ${scope.setupPolicy}; Node: ${scope.nodeExecutable}`,
+    'linked worktrees use this repository binding and scope; a different repository binding needs its own fresh proposal and consent',
+    `reviewers: ${capability.reviewers.map(r => `${r.provider}:${r.id} (${r.model})`).join(', ')}`,
+    `selection: targets=${options.targets.join(',')}; hosts=${options.hosts.join(',')}; Superpowers=${options.superpowers ?? 'detected'}`,
+    `runtime: ${capability.version} ${capability.digest}; generation ${generationPlan.kind} ${generationPlan.generation}`,
+    'checks: static support, local Git/index/ignore/path/runtime/config checks; no model review is run',
+    'profile assumption: standard Codex profile at :workspace; profile evidence is not read, managed policy/project trust/shadowing/live client readiness are unverified, and known deny is respected',
+    'provider use: a later cross_review can send the committed spec or diff to the listed provider and may consume that provider account quota, including Anthropic quota',
+    'recovery: a concurrent checkout edit makes the proposal stale; a late failure can leave pending state and config may already have changed, requiring explicit recovery',
+    ...input.proposal.edits.map(edit => displayEdit(edit, beforeImages)),
+  ];
 }
 
 const BLOCK_FILE: Readonly<Record<Target, string>> = { claude: 'CLAUDE.md', agents: 'AGENTS.md' };
@@ -94,8 +230,42 @@ function aliasError(root: string, a: string, b: string): string | null {
 
 const readOrNull = (path: string): string | null => (existsSync(path) ? readFileSync(path, 'utf8') : null);
 
+const readBytesOrNull = (path: string): Buffer | null => (existsSync(path) ? readFileSync(path) : null);
+
 // A project path (`/`-separated) on disk.
 const onDisk = (root: string, path: string) => join(root, ...path.split('/'));
+
+function readPermissionConfig(root: string): Buffer | null {
+  const directory = join(root, '.codex');
+  const aliases = (parent: string, expected: string) => {
+    let names: string[];
+    try { names = readdirSync(parent); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
+    const matches = names.filter(name => name.toLocaleLowerCase('en-US') === expected.toLocaleLowerCase('en-US'));
+    if (matches.some(name => name !== expected) || matches.length > 1) throw new Error(`ambiguous config path component: ${expected}`);
+  };
+  aliases(root, '.codex');
+  let directoryStat;
+  try { directoryStat = lstatSync(directory, { bigint: true }); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; }
+  if (!directoryStat.isDirectory() || directoryStat.isSymbolicLink() || realpathSync.native(directory) !== directory) {
+    throw new Error('.codex must be a canonical real directory');
+  }
+  aliases(directory, 'config.toml');
+  const file = join(directory, 'config.toml');
+  let before;
+  try { before = lstatSync(file, { bigint: true }); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; }
+  if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1n || realpathSync.native(file) !== file) {
+    throw new Error('.codex/config.toml must be a canonical, single-link regular file');
+  }
+  const bytes = readFileSync(file);
+  const after = lstatSync(file, { bigint: true });
+  if (before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size || before.mtimeNs !== after.mtimeNs) {
+    throw new Error('.codex/config.toml changed while being read');
+  }
+  return bytes;
+}
 
 const CODEX_CONFIG_PATH = '.codex/config.toml';
 
@@ -160,12 +330,17 @@ function prepareDelivery(root: string, home: string, opts: InstallOptions) {
   for (const key of filesUnder(skillsDir)) skills[key] = readFileSync(join(skillsDir, ...key.split('/')), 'utf8');
   const constitution = readFileSync(packagePath('constitution', 'constitution.md'), 'utf8');
 
+  const projectPaths = plannedPaths({ targets: opts.targets, skillKeys: Object.keys(skills) });
+  const before: Record<string, Buffer | null> = {};
+  const textBefore = (path: string): string | null => {
+    if (!(path in before)) before[path] = readBytesOrNull(onDisk(root, path));
+    return before[path]?.toString('utf8') ?? null;
+  };
   const existing: Record<string, string> = {};
-  for (const path of plannedPaths({ targets: opts.targets, skillKeys: Object.keys(skills) })) {
-    const text = readOrNull(onDisk(root, path));
+  for (const path of projectPaths) {
+    const text = textBefore(path);
     if (text !== null) existing[path] = text;
   }
-
   const projectClaudeSettings = readOrNull(onDisk(root, '.claude/settings.json'));
   const codexCache = join(home, '.codex', 'plugins', 'cache');
   const superpowers = detectSuperpowers({
@@ -179,14 +354,14 @@ function prepareDelivery(root: string, home: string, opts: InstallOptions) {
     targets: opts.targets,
     sources: { skills, constitution },
     existing,
-    manifest: readOrNull(onDisk(root, MANIFEST_PATH)),
+    manifest: textBefore(MANIFEST_PATH),
     superpowers,
-    gitignore: readOrNull(onDisk(root, GITIGNORE_PATH)),
-    detentJson: readOrNull(onDisk(root, DETENT_JSON_PATH)),
+    gitignore: textBefore(GITIGNORE_PATH),
+    detentJson: textBefore(DETENT_JSON_PATH),
     version,
   };
   if (opts.superpowers !== undefined) input.superpowersFlag = opts.superpowers;
-  return { plan: planInstall(input), superpowers, pluginEnabled: detentPluginEnabled(projectClaudeSettings) };
+  return { plan: planInstall(input), superpowers, pluginEnabled: detentPluginEnabled(projectClaudeSettings), before };
 }
 
 export async function install(argv: readonly string[], io: InstallIo): Promise<number> {
@@ -222,7 +397,7 @@ export async function install(argv: readonly string[], io: InstallIo): Promise<n
     if ((announceWarnings || !plan.ok) && pluginEnabled && opts.targets.includes('claude')) {
       io.err('install: warning: the detent plugin is enabled in .claude/settings.json; with the skills copied into .claude/skills/ as well, Claude sees each skill twice (detent:design-spec and detent-design-spec)');
     }
-    if (plan.ok) return { plan, superpowers };
+    if (plan.ok) return { plan, superpowers, before: delivery.before };
     if ('error' in plan) return fail(EXIT.usage, plan.error);
     for (const c of plan.conflicts) io.err(`install: conflict: ${c.path}: ${c.reason}`);
     return fail(EXIT.conflict, `nothing written; restore ${plan.conflicts.length === 1 ? 'this file' : 'these files'} by hand or move the change outside the markers, then run install again`);
@@ -248,7 +423,8 @@ export async function install(argv: readonly string[], io: InstallIo): Promise<n
     if (typeof delivery === 'number') return delivery;
   }
 
-  const { plan, superpowers } = delivery;
+  let plan = delivery.plan;
+  let superpowers = delivery.superpowers;
   const prefix = opts.dryRun ? 'dry-run: ' : '';
   const print = (line: string) => io.out(`${prefix}${line}`);
   for (const a of plan.actions) print(`${a.kind.padEnd(9)} ${a.path}`);
@@ -266,13 +442,89 @@ export async function install(argv: readonly string[], io: InstallIo): Promise<n
       return fail(EXIT.conflict, 'cannot verify whether .codex/config.toml is tracked in this checkout; nothing written');
     }
   }
+  if (!opts.dryRun && codexRequested && (opts.permissions === 'ask' || opts.permissions === 'apply')) {
+    try { delivery.before[CODEX_CONFIG_PATH] = readPermissionConfig(root); }
+    catch (error) { return fail(EXIT.conflict, `cannot safely read .codex/config.toml: ${messageOf(error)}; nothing written`); }
+  }
   if (opts.dryRun) {
     print('nothing written');
     return EXIT.ok;
   }
-  // The later transaction must validate and apply the entire reviewed proposal. Ordinary
-  // delivery cannot apply any part of it, or receive its privileged write scope.
-  if (opts.permissions === 'apply') return fail(EXIT.incomplete, 'permission proposal apply is unavailable; nothing written');
+  let permissionIssue: string | null = null;
+  let permissionAwaited = false;
+  let transactionConsentGranted = false;
+  if (codexRequested && (opts.permissions === 'ask' || opts.permissions === 'apply')
+    && io.prepareLocalPermission !== undefined && io.chooseConsent !== undefined) {
+    try {
+      permissionAwaited = true;
+      const applyProposal = opts.permissions === 'apply'
+        ? readApplyProposal(opts.proposal as string, io.cwd, opts.expectHash as string) : undefined;
+      const sealedBefore = Object.freeze(Object.fromEntries(Object.entries(delivery.before)
+        .map(([path, bytes]) => [path, bytes === null ? null : Buffer.from(bytes)])));
+      const context: InstallPermissionContext = { root, opts, hosts, plan, before: Object.freeze(Object.fromEntries(
+        Object.entries(sealedBefore).map(([path, bytes]) => [path, bytes === null ? null : Buffer.from(bytes)]))),
+        ...(applyProposal === undefined ? {} : { applyProposal }) };
+      const prepared = await io.prepareLocalPermission(context);
+      validateDeliveryBaselines({ ...context, before: sealedBefore }, prepared.input);
+      if (applyProposal !== undefined) {
+        if (prepared.input.proposal.generationPlan.generation !== applyProposal.generationHint
+          || !matchesPermissionProposal(applyProposal.bytes, applyProposal.sha256, buildPermissionProposal(prepared.input.proposal))) {
+          return fail(EXIT.conflict, 'saved permission proposal is stale; nothing written');
+        }
+      }
+      const result = await runLocalPermissionTransaction(prepared.input, {
+        ...prepared.deps,
+        authorize: async request => {
+          const approved = await io.chooseConsent!({ ...request, details: consentDetails(prepared.input, sealedBefore) });
+          transactionConsentGranted = approved === true;
+          return approved;
+        },
+      });
+      if (result.status === 'active') {
+        io.out(`${hosts.filter(host => host !== 'agy').join(',')}: local permission configured; start a new client session in this checkout; native policy and live review remain unverified`);
+        if (hosts.includes('agy')) io.out(AGY_MANUAL);
+        return EXIT.ok;
+      }
+      if (result.status !== 'refused') {
+        const detail = result.status === 'pending'
+          ? `${result.reason}; config may have changed: ${result.configMayHaveChanged}`
+          : result.status === 'stale' || result.status === 'needs-action'
+            ? `${result.reason}; no checkout journal changes committed, though the protected generation may have been published`
+            : `lock busy: ${result.lock}; no checkout journal changes committed, though the protected generation may have been published`;
+        io.out(`${hosts.filter(host => host !== 'agy').join(',')}: permission setup incomplete (${result.status}: ${detail}); runtime and live review unverified`);
+        if (result.status === 'stale' && opts.permissions === 'apply') return fail(EXIT.conflict, `${result.reason}; no checkout journal changes committed, though the protected generation may have been published`);
+        return EXIT.incomplete;
+      }
+      permissionIssue = opts.permissions === 'apply' ? 'consent refused; nothing written' : 'consent declined; no permission granted';
+    } catch (error) {
+      if (transactionConsentGranted) {
+        return fail(EXIT.incomplete, `permission transaction failed after direct consent: ${messageOf(error)}; protected runtime or checkout state may have changed, inspect before retrying`);
+      }
+      if (opts.permissions === 'apply') return fail(EXIT.conflict, `permission proposal is stale or unavailable: ${messageOf(error)}; nothing written`);
+      permissionIssue = messageOf(error);
+    }
+  }
+  if (permissionAwaited && opts.permissions === 'ask' && permissionIssue !== null) {
+    const originalConfig = delivery.before[CODEX_CONFIG_PATH] ?? null;
+    const refreshed = preflight(true);
+    if (typeof refreshed === 'number') return refreshed;
+    delivery = refreshed;
+    plan = delivery.plan;
+    superpowers = delivery.superpowers;
+    try {
+      const currentConfig = readPermissionConfig(root);
+      if (originalConfig === null ? currentConfig !== null : currentConfig === null || !originalConfig.equals(currentConfig)) {
+        return fail(EXIT.conflict, '.codex/config.toml changed while awaiting permission; nothing written');
+      }
+      delivery.before[CODEX_CONFIG_PATH] = currentConfig;
+    } catch (error) {
+      return fail(EXIT.conflict, `cannot safely re-read .codex/config.toml: ${messageOf(error)}; nothing written`);
+    }
+  }
+  if (codexRequested && opts.permissions === 'ask' && (io.prepareLocalPermission === undefined || io.chooseConsent === undefined)) {
+    permissionIssue = 'validated runtime and checkout proposal assembly unavailable; no permission granted';
+  }
+  if (opts.permissions === 'apply') return fail(EXIT.incomplete, 'permission proposal apply needs a supported assembly and direct TTY consent; nothing written');
 
   // In plan order, so the manifest goes last.
   const writes = plan.actions.filter((a): a is Extract<Action, { content: string }> => a.kind === 'create' || a.kind === 'update');
@@ -285,7 +537,12 @@ export async function install(argv: readonly string[], io: InstallIo): Promise<n
       return fail(EXIT.usage, `writing ${a.path} failed: ${messageOf(error)}`);
     }
   }
-  if (hosts.includes('agy')) io.out('agy: manual host setup. Use npx -y @ysilvestrov/detent cross-review --author <id>. Use --author agy on Gemini or --author claude on Claude. Handle any host approval manually for that exact invocation.');
+  if (permissionIssue !== null) {
+    io.out(`${hosts.filter(host => host !== 'agy').join(',')}: files delivered; permission setup incomplete (${permissionIssue}); no permission granted`);
+    if (hosts.includes('agy')) io.out(AGY_MANUAL);
+    return EXIT.incomplete;
+  }
+  if (hosts.includes('agy')) io.out(AGY_MANUAL);
   if (codexRequested) {
     io.out(`${hosts.filter((host) => host !== 'agy').join(',')}: files delivered; permission setup incomplete; runtime and live review unverified`);
     return EXIT.incomplete;
