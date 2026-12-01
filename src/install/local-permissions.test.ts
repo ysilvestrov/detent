@@ -184,4 +184,105 @@ describe('guarded local permission transaction', () => {
     expect(existsSync(f.registration)).toBe(false);
     expect(existsSync(f.entrypoint)).toBe(true);
   });
+
+  test('revalidates an unchanged active checkout without consent or checkout writes', async () => {
+    const f = fixture();
+    const first = await runLocalPermissionTransaction(f.input, dependencies(f));
+    expect(first.status).toBe('active');
+    if (first.status !== 'active') return;
+    const receipt = first.record.checkoutReceipts.find(item => item.root === f.root)!;
+    const generationPlan = { kind: 'reuse' as const, previousGeneration: f.generationPlan.generation, generation: f.generationPlan.generation };
+    const proposal: PermissionProposalInput = {
+      ...f.proposal(f.config), expectedRevision: first.record.revision, generationPlan,
+    };
+    const activeInput = { ...f.input, proposal };
+    const registrationBefore = readFileSync(f.registration);
+    const configBefore = readFileSync(f.configPath);
+    const authorize = vi.fn(async () => { throw new Error('active reuse must not ask for consent'); });
+    const verifyLocal = vi.fn(async request => {
+      expect(request.target).toEqual({ phase: 'after-config', root: f.root, transactionId: receipt.transactionId,
+        configHash: sha256(configBefore) });
+      return proof(request.target);
+    });
+    const result = await runLocalPermissionTransaction(activeInput, dependencies(f, {
+      prepareDataRoot: () => undefined,
+      authorize,
+      rebuildUnderProjectLock: async () => ({ status: 'fresh', decision: 'reuse', proposal }),
+      verifyLocal,
+    }), 'reuse');
+    expect(result.status).toBe('active');
+    expect(authorize).not.toHaveBeenCalled();
+    expect(verifyLocal).toHaveBeenCalledTimes(1);
+    expect(readFileSync(f.registration)).toEqual(registrationBefore);
+    expect(readFileSync(f.configPath)).toEqual(configBefore);
+  });
+
+  test('allows a verified current scope to attach a linked checkout without a new grant', async () => {
+    const f = fixture();
+    const first = await runLocalPermissionTransaction(f.input, dependencies(f));
+    expect(first.status).toBe('active');
+    if (first.status !== 'active') return;
+    const linkedRoot = join(f.base, 'linked');
+    mkdirSync(join(linkedRoot, '.git'), { recursive: true });
+    const generationPlan = { kind: 'reuse' as const, previousGeneration: f.generationPlan.generation, generation: f.generationPlan.generation };
+    const proposal: PermissionProposalInput = {
+      ...f.proposal(null), root: linkedRoot, expectedRevision: first.record.revision, generationPlan,
+    };
+    const authorize = vi.fn(async () => { throw new Error('linked reuse must not ask for a new grant'); });
+    const result = await runLocalPermissionTransaction({ ...f.input, proposal }, dependencies(f, {
+      prepareDataRoot: () => undefined,
+      authorize,
+      rebuildUnderProjectLock: async () => ({ status: 'fresh', decision: 'reuse', proposal }),
+    }), 'reuse');
+    expect(result.status).toBe('active');
+    if (result.status !== 'active') return;
+    expect(authorize).not.toHaveBeenCalled();
+    expect(result.package).toEqual({ generation: f.generationPlan.generation, reused: true });
+    expect(result.record.scopes).toHaveLength(1);
+    expect(result.record.checkoutReceipts.find(item => item.root === linkedRoot)?.approval).toBeNull();
+    expect(readFileSync(join(linkedRoot, '.codex', 'config.toml'))).toEqual(f.config);
+  });
+
+  test('rejects proposal drift found after active local verification', async () => {
+    const f = fixture();
+    const first = await runLocalPermissionTransaction(f.input, dependencies(f));
+    expect(first.status).toBe('active');
+    if (first.status !== 'active') return;
+    const generationPlan = { kind: 'reuse' as const, previousGeneration: f.generationPlan.generation, generation: f.generationPlan.generation };
+    const proposal: PermissionProposalInput = { ...f.proposal(f.config), expectedRevision: first.record.revision, generationPlan };
+    const registrationBefore = readFileSync(f.registration);
+    let rechecks = 0;
+    const verifyLocal = vi.fn(async request => proof(request.target));
+    const result = await runLocalPermissionTransaction({ ...f.input, proposal }, dependencies(f, {
+      prepareDataRoot: () => undefined,
+      authorize: vi.fn(async () => true),
+      rebuildUnderProjectLock: async () => {
+        rechecks++;
+        return rechecks === 1 ? { status: 'fresh', decision: 'reuse', proposal }
+          : { status: 'stale', reason: 'observed checkout bytes changed after verification' };
+      },
+      verifyLocal,
+    }), 'reuse');
+    expect(verifyLocal).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({ status: 'stale', reason: 'observed checkout bytes changed after verification' });
+    expect(rechecks).toBe(2);
+    expect(readFileSync(f.registration)).toEqual(registrationBefore);
+  });
+
+  test('refuses reuse when the locked planner does not confirm the disposition', async () => {
+    const f = fixture();
+    const first = await runLocalPermissionTransaction(f.input, dependencies(f));
+    expect(first.status).toBe('active');
+    if (first.status !== 'active') return;
+    const generationPlan = { kind: 'reuse' as const, previousGeneration: f.generationPlan.generation, generation: f.generationPlan.generation };
+    const proposal: PermissionProposalInput = { ...f.proposal(f.config), expectedRevision: first.record.revision, generationPlan };
+    const authorize = vi.fn(async () => true);
+    const result = await runLocalPermissionTransaction({ ...f.input, proposal }, dependencies(f, {
+      prepareDataRoot: () => undefined,
+      authorize,
+      rebuildUnderProjectLock: async () => ({ status: 'fresh', proposal }),
+    }), 'reuse');
+    expect(result.status).toBe('stale');
+    expect(authorize).not.toHaveBeenCalled();
+  });
 });
