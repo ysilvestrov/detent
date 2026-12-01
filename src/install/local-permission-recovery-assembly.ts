@@ -40,10 +40,10 @@ export type LocalPermissionRecoveryAssemblyEnvironment = Readonly<{
 }>;
 
 function prepareInput(environment: LocalPermissionRecoveryAssemblyEnvironment, refresh: LocalPermissionRecoveryRefresh,
-  intent: NonNullable<ProtectedRecord['checkoutIntent']>, expectedRevision: number): PendingPermissionRecoveryInput {
-  return { intent, observed: refresh.observed, delivery: refresh.delivery, currentConfig: refresh.currentConfig,
+  intent: NonNullable<ProtectedRecord['checkoutIntent']>, record: ProtectedRecord): PendingPermissionRecoveryInput {
+  return { intent, record, observed: refresh.observed, delivery: refresh.delivery, currentConfig: refresh.currentConfig,
     tracked: refresh.tracked, binding: environment.binding, capability: environment.capability, scope: environment.scope,
-    pin: environment.pin, generationPlan: environment.generationPlan, expectedRevision, options: environment.options };
+    pin: environment.pin, generationPlan: environment.generationPlan, expectedRevision: record.revision, options: environment.options };
 }
 
 export async function recoverAssembledPendingLocalPermission(
@@ -55,7 +55,7 @@ export async function recoverAssembledPendingLocalPermission(
     throw new Error('no matching pending checkout intent exists');
   }
   const first = await environment.refresh(record, published);
-  const seed = rebuildPendingPermissionProposal(prepareInput(environment, first, record.checkoutIntent, record.revision));
+  const seed = rebuildPendingPermissionProposal(prepareInput(environment, first, record.checkoutIntent, record));
   if (!seed.ok) throw new Error(seed.reason);
   const proposal = seed.proposalInput;
   const recovery = await recoverPendingLocalPermissionTransaction({ dataRoot: environment.dataRoot,
@@ -64,12 +64,12 @@ export async function recoverAssembledPendingLocalPermission(
       const current = context.record.checkoutIntent;
       if (!current || current.root !== environment.root) return { status: 'stale' as const, reason: 'pending checkout intent changed' };
       const fresh = await environment.refresh(context.record, context.published);
-      const rebuilt = rebuildPendingPermissionProposal(prepareInput(environment, fresh, current, context.record.revision));
+      const rebuilt = rebuildPendingPermissionProposal(prepareInput(environment, fresh, current, context.record));
       if (!rebuilt.ok) return { status: 'stale' as const, reason: rebuilt.reason };
       return { status: 'fresh' as const, proposal: rebuilt.proposalInput, observed: fresh.observed };
     },
     verifyLocal: async request => {
-      await environment.support({ proposal: prepareInput(environment, first, record.checkoutIntent!, record.revision), phase: request.target.phase });
+      await environment.support({ proposal: prepareInput(environment, first, record.checkoutIntent!, record), phase: request.target.phase });
       if (environment.verifyLocal !== undefined) return environment.verifyLocal(request);
       return verifyLocalPermissionTarget(request, { dataRoot: environment.dataRoot, generation: environment.generationPlan.generation });
     },

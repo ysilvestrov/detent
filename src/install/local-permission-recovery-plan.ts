@@ -1,8 +1,8 @@
 import type { ProtectedCapability, } from '../mcp/registration.js';
 import { sha256 } from '../runtime/contract.js';
-import type { CheckoutIntent, ProjectBinding, Scope } from '../runtime/project-record.js';
+import { checkoutReceiptHash, checkoutWasRevoked, type CheckoutIntent, type ProjectBinding, type ProtectedRecord, type Scope } from '../runtime/project-record.js';
 import type { ProtectedGenerationPlan } from '../runtime/store.js';
-import { planLocalCodexConfig } from './codex-config.js';
+import { planLocalCodexConfig, planLocalCodexConfigRestoration, planLocalCodexConfigFromArchive } from './codex-config.js';
 import { planConfigIgnore } from './codex-config.js';
 import type { CheckoutEdit } from './checkout-journal.js';
 import { rebuildPendingCheckoutEdits, type CheckoutReplayObservation } from './checkout-replay.js';
@@ -13,6 +13,8 @@ type Delivery = Extract<InstallPlan, { ok: true }>;
 type Failure = { ok: false; kind: 'needs-action'; reason: string };
 export type PendingPermissionRecoveryInput = Readonly<{
   intent: CheckoutIntent;
+  /** Fresh protected history, supplied again under the project lock. */
+  record?: ProtectedRecord;
   observed: readonly CheckoutReplayObservation[];
   delivery: Delivery;
   currentConfig: Buffer | null;
@@ -33,15 +35,30 @@ export type PendingPermissionRecoveryPlan =
 const fail = (reason: string): Failure => ({ ok: false, kind: 'needs-action', reason });
 const hash = (bytes: Buffer | null): string | null => bytes === null ? null : sha256(bytes);
 
-/** Rebuilds an interrupted initial checkout without changing its durable intent. */
+/** Rebuilds an interrupted checkout from its exact protected history without changing its durable intent. */
 export function rebuildPendingPermissionProposal(input: PendingPermissionRecoveryInput): PendingPermissionRecoveryPlan {
   try {
     const steps = input.intent.steps;
     const observed = new Map(input.observed.map(item => [item.path, item]));
     if (observed.size !== input.observed.length
       || steps.some(step => !observed.has(step.path))) return fail('pending checkout observations do not cover the saved intent exactly');
-    if (input.expectedRevision < 1 || input.intent.previousPin !== null || input.intent.previousReceiptHash !== null) {
-      return fail('only an initial pending checkout can use this recovery planner');
+    if (input.expectedRevision < 1) return fail('pending checkout revision is invalid');
+    const receipt = input.record?.checkoutReceipts.find(item => item.root === input.intent.root);
+    const archive = input.record?.checkoutCleanup.find(item => item.root === input.intent.root);
+    const samePin = (left: typeof input.intent.pin, right: typeof input.intent.pin): boolean =>
+      left.version === right.version && left.digest === right.digest && left.generation === right.generation
+      && left.nodeExecutable === right.nodeExecutable;
+    if (input.record && (input.record.revision !== input.expectedRevision || input.record.checkoutIntent?.id !== input.intent.id)) {
+      return fail('fresh protected history differs from the pending intent');
+    }
+    if (checkoutReceiptHash(receipt) !== input.intent.previousReceiptHash
+      || (receipt ? input.intent.previousPin === null || !samePin(receipt.pin, input.intent.previousPin)
+        : input.intent.previousPin !== null)) return fail('pending previous receipt or pin differs from fresh protected history');
+    if (receipt && archive) return fail('pending checkout has ambiguous verified and archived ownership');
+    if (archive && (!samePin(archive.pin, input.intent.pin)
+      || archive.ownedBlockHash !== input.intent.ownedBlockHashes.codexConfig
+      || archive.previousReceiptHash !== input.intent.previousReceiptHash)) {
+      return fail('pending cleanup archive differs from the saved pin or ownership');
     }
     if (input.tracked) return fail('project Codex config is tracked');
     const observedConfig = observed.get('.codex/config.toml');
@@ -68,9 +85,25 @@ export function rebuildPendingPermissionProposal(input: PendingPermissionRecover
       // The exact after-image is already present; replay intentionally receives
       // no candidate for a step that has already been completed.
     } else if (currentConfigHash === configStep.beforeHash) {
-      const config = planLocalCodexConfig({ mode: 'setup', current: input.currentConfig, pin: input.pin,
-        ownedBlockHash: null, tracked: input.tracked, history: null });
-      if (!('after' in config) || config.after === null || hash(config.after) !== configStep.afterHash) {
+      let config;
+      if (archive) {
+        config = planLocalCodexConfigFromArchive({ current: input.currentConfig, tracked: input.tracked, archive,
+          paths: { entrypoint: input.pin.entrypoint, registration: input.pin.registration } });
+      } else if (receipt) {
+        config = planLocalCodexConfig({ mode: 'setup', current: input.currentConfig, pin: input.pin,
+          ownedBlockHash: receipt.ownedBlockHashes.codexConfig, tracked: input.tracked,
+          history: { verifiedRevision: receipt.verifiedRevision, revokedAt: receipt.revokedAt } });
+        if (checkoutWasRevoked(input.record!, input.intent.root) || config.kind === 'needs-action') {
+          if (!samePin(receipt.pin, input.intent.pin)) return fail('pending restoration requires the exact previous receipt pin');
+          config = planLocalCodexConfigRestoration({ current: input.currentConfig, tracked: input.tracked,
+            previous: { ownedBlockHash: receipt.ownedBlockHashes.codexConfig, pin: input.pin } });
+        }
+      } else {
+        config = planLocalCodexConfig({ mode: 'setup', current: input.currentConfig, pin: input.pin,
+          ownedBlockHash: null, tracked: input.tracked, history: null });
+      }
+      if (!('after' in config) || config.after === null || hash(config.after) !== configStep.afterHash
+        || config.ownedBlockHash !== input.intent.ownedBlockHashes.codexConfig) {
         return fail('current config cannot reproduce the saved pending after-image');
       }
       planned.push({ subject: configStep.subject, path: configStep.path, beforeHash: configStep.beforeHash, after: config.after });
