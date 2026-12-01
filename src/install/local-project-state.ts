@@ -8,6 +8,7 @@ const MAX_PROJECTS = 64;
 const MAX_REGISTRATION_BYTES = 1024 * 1024;
 const MAX_TOTAL_BYTES = 8 * 1024 * 1024;
 const missing = (error: unknown): boolean => (error as NodeJS.ErrnoException).code === 'ENOENT';
+const sameNativePath = (left: string, right: string): boolean => win32.normalize(left).toLocaleLowerCase('en-US') === win32.normalize(right).toLocaleLowerCase('en-US');
 
 export type ReadOnlyProtectedRecord = Readonly<{ record: ProtectedRecord; bytes: Buffer }>;
 export type LocalProjectStateResult =
@@ -27,15 +28,15 @@ function canonicalDirectory(path: string, label: string): string {
   if (process.platform !== 'win32') return conflict(`${label} is supported only on Windows`);
   if (!win32.isAbsolute(path) || win32.normalize(path) !== path || !/^[A-Za-z]:\\/u.test(path)
     || path.startsWith('\\\\')) return conflict(`${label} must be an ordinary canonical Windows path`);
-  if (realpathSync.native(path) !== path) return conflict(`${label} is not a native canonical path`);
+  if (!sameNativePath(realpathSync.native(path), path)) return conflict(`${label} is not a native canonical path`);
   for (let current = path; ; current = dirname(current)) {
     const stat = lstatSync(current);
-    if (!stat.isDirectory() || stat.isSymbolicLink() || realpathSync.native(current) !== current) {
+    if (!stat.isDirectory() || stat.isSymbolicLink() || !sameNativePath(realpathSync.native(current), current)) {
       return conflict(`${label} has an unsafe or noncanonical ancestor`);
     }
     if (dirname(current) === current) break;
   }
-  return path;
+  return realpathSync.native(path);
 }
 
 const keyPath = (path: string): string => win32.normalize(path).toLocaleLowerCase('en-US');
@@ -133,7 +134,7 @@ function dataRootAncestors(dataRoot: string, localAppDataRoot: string): string[]
 export function locateLocalProjectStateAt(input: LocalProjectStateAtInput): LocalProjectStateResult {
   try {
     const localAppDataRoot = canonicalDirectory(input.localAppDataRoot, 'local application data');
-    if (input.dataRoot !== join(localAppDataRoot, 'detent')) throw new Error('protected root is not the canonical local Detent data root');
+    if (!sameNativePath(input.dataRoot, join(localAppDataRoot, 'detent'))) throw new Error('protected root is not the canonical local Detent data root');
     const cwd = canonicalDirectory(input.cwd, 'current working directory');
     const tempRoot = canonicalDirectory(input.tempRoot, 'temporary directory');
     if (overlaps(input.dataRoot, cwd) || currentCheckoutRoots(cwd).some(root => overlaps(input.dataRoot, root))
@@ -141,11 +142,12 @@ export function locateLocalProjectStateAt(input: LocalProjectStateAtInput): Loca
       throw new Error('protected data root overlaps the current checkout or temporary directory');
     }
     let dataRootExists = false;
-    try { canonicalDirectory(input.dataRoot, 'protected data root'); dataRootExists = true; }
+    let dataRoot = input.dataRoot;
+    try { dataRoot = canonicalDirectory(input.dataRoot, 'protected data root'); dataRootExists = true; }
     catch (error) { if (!missing(error)) throw error; }
     if (!dataRootExists) return { status: 'not-found', reason: 'canonical local Detent data root is absent' };
 
-    const projectsPath = protectedPath(input.dataRoot, 'projects');
+    const projectsPath = protectedPath(dataRoot, 'projects');
     let projects;
     try { projects = lstatSync(projectsPath); }
     catch (error) {
@@ -162,12 +164,12 @@ export function locateLocalProjectStateAt(input: LocalProjectStateAtInput): Loca
     for (const projectId of entries) {
       if (totalBytes >= MAX_TOTAL_BYTES) throw new Error('protected registration inventory exceeds the read limit');
       if (!/^[a-f0-9]{64}$/u.test(projectId)) throw new Error(`unrecognized protected project directory: ${projectId}`);
-      const directory = protectedPath(input.dataRoot, `projects/${projectId}`);
+      const directory = protectedPath(dataRoot, `projects/${projectId}`);
       const directoryStat = lstatSync(directory);
       if (!directoryStat.isDirectory() || directoryStat.isSymbolicLink() || realpathSync.native(directory) !== directory) {
         throw new Error(`protected project directory is unsafe or noncanonical: ${projectId}`);
       }
-      const snapshot = readProtectedProjectRegistration(input.dataRoot, projectId,
+      const snapshot = readProtectedProjectRegistration(dataRoot, projectId,
         Math.min(MAX_REGISTRATION_BYTES, MAX_TOTAL_BYTES - totalBytes));
       if (!snapshot) continue;
       totalBytes += snapshot.bytes.length;
@@ -175,7 +177,7 @@ export function locateLocalProjectStateAt(input: LocalProjectStateAtInput): Loca
       records.push(snapshot);
     }
 
-    const ancestors = dataRootAncestors(input.dataRoot, localAppDataRoot);
+    const ancestors = dataRootAncestors(dataRoot, localAppDataRoot);
     const matches: { record: ProtectedRecord; root: string }[] = [];
     for (const { record } of records) {
       const registeredPaths = [record.mainRoot, record.gitCommonDir, ...record.worktrees.map(tree => tree.root)];
@@ -192,7 +194,7 @@ export function locateLocalProjectStateAt(input: LocalProjectStateAtInput): Loca
     if (matches.length === 0) return { status: 'not-found', reason: 'current directory is outside every registered project checkout' };
     if (matches.length !== 1) return { status: 'ambiguous', reason: 'current directory belongs to multiple or nested registered project roots' };
     const match = matches[0]!;
-    return { status: 'found', dataRoot: input.dataRoot, binding: {
+    return { status: 'found', dataRoot, binding: {
       mainRoot: match.record.mainRoot, gitCommonDir: match.record.gitCommonDir,
       gitCommonIdentity: { ...match.record.gitCommonIdentity }, gitExecutable: match.record.gitExecutable,
     }, record: match.record, root: match.root };
