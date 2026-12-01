@@ -12,7 +12,9 @@ const base = realpathSync.native(mkdtempSync(join(tmpdir(), 'detent-smoke-')));
 const pack = join(base, 'pack');
 const consumer = join(base, 'consumer');
 const home = join(base, 'home');
-for (const dir of [pack, consumer, home]) mkdirSync(dir);
+const localAppData = join(home, 'localappdata');
+const runtimeTemp = join(base, 'runtime-temp');
+for (const dir of [pack, consumer, home, localAppData, runtimeTemp]) mkdirSync(dir);
 console.log(`smoke: working in ${base}`);
 
 function fail(message, result) {
@@ -42,7 +44,7 @@ function step(command, args, cwd) {
 
 // The result must not depend on who runs the script or on the home of the machine: `install` reads
 // ~/.claude/settings.json and the Codex plugin cache before it looks at any flag.
-const detentEnv = { ...process.env, HOME: home, USERPROFILE: home };
+const detentEnv = { ...process.env, HOME: home, USERPROFILE: home, LOCALAPPDATA: localAppData, TEMP: runtimeTemp, TMP: runtimeTemp };
 delete detentEnv.DETENT_AUTHOR;
 delete detentEnv.CROSS_REVIEW_ACTIVE;
 // `pr-review` reads the event of a CI run; a smoke run in Actions must not look like one.
@@ -101,6 +103,8 @@ detent(['--version'], { code: 0, stdout: (out) => out.trim() === version });
 detent(['--help'], { code: 0, stdout: (out) => out.includes('mcp') });
 detent([], { code: 2, stderr: (err) => err.includes('Usage:') });
 for (const command of ['cross-review', 'pr-review', 'install']) detent([command, '--help'], { code: 0 });
+detent(['doctor', '--help'], { code: 0, stdout: (out) => out.includes('detent doctor') });
+detent(['permissions', 'revoke', '--help'], { code: 0, stdout: (out) => out.includes('detent permissions revoke') });
 detent(['mcp', '--help'], { code: 0, stdout: (out) => out.includes('detent mcp --registration') });
 detent(['mcp', '--registration', join(base, 'missing-registration.json')], { code: 1, stderr: (err) => err.includes('ENOENT') || err.toLowerCase().includes('no such file or directory') });
 const mcpRepo = join(base, 'mcp-repo');
@@ -207,6 +211,11 @@ const deliveredReview = readFileSync(join(consumer, '.agents', 'skills', 'detent
 if (!deliveredReview.includes('npx -y @ysilvestrov/detent cross-review --author <id>')) fail('Antigravity legacy command missing');
 detent(['install', '--claude'], { code: 0, stdout: (out) => !out.includes('permission setup incomplete') });
 detent(['install', '--agents', '--hosts', 'codex-cli', '--permissions', 'skip'], { code: 6 });
+const mixedDoctor = detent(['doctor', '--json'], { code: 6 });
+const mixedDoctorReport = JSON.parse(mixedDoctor.stdout);
+if (mixedDoctorReport.filesInstalled !== true || mixedDoctorReport.permissionSetupComplete !== false) {
+  fail('doctor did not report the mixed Agents+Claude delivery as incomplete', mixedDoctor);
+}
 
 // Exercise the packed CLI's readline path with terminal-capable streams, including
 // immediate EOF. The preload marks these controlled pipes as terminal streams.
@@ -241,6 +250,11 @@ step('git', ['init', '-q'], claudeOnlyRepo);
 detent(['install', '--claude', '--hosts', 'codex-desktop', '--permissions', 'skip'], { code: 6, cwd: claudeOnlyRepo });
 if (existsSync(join(claudeOnlyRepo, 'AGENTS.md')) || existsSync(join(claudeOnlyRepo, '.agents'))) fail('explicit Codex host changed Claude-only targets');
 requireFile(claudeOnlyRepo, 'CLAUDE.md', 'Claude-only Codex request');
+const claudeOnlyDoctor = detent(['doctor', '--json'], { code: 0, cwd: claudeOnlyRepo });
+const claudeOnlyDoctorReport = JSON.parse(claudeOnlyDoctor.stdout);
+if (claudeOnlyDoctorReport.runtimeVerified !== 'not-required' || claudeOnlyDoctorReport.filesInstalled !== true) {
+  fail('doctor did not report Claude-only delivery as not-required and ready-local', claudeOnlyDoctor);
+}
 
 // A tracked config blocks intended configuration before ordinary delivery, while
 // skip and Antigravity do not intend a Codex config change.
