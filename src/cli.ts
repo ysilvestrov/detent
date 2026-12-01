@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // The `detent` command: a router over its subcommands.
-import { readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { readFileSync, realpathSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { crossReview, USAGE as CROSS_REVIEW_USAGE } from './commands/cross-review.js';
@@ -16,6 +16,7 @@ import { parseInstallArgs, type InstallHost } from './install/args.js';
 import { locateLocalProjectState } from './install/local-project-state.js';
 import { findInstalledDeliveryRoot } from './commands/local-state.js';
 import { checkWindowsDoctorStaticSupport } from './install/windows-local-readiness.js';
+import { prepareWindowsInstallFromHost } from './install/windows-install-preparer.js';
 
 const USAGE = `Usage: npx -y @ysilvestrov/detent <command>
 
@@ -126,15 +127,26 @@ function main(argv: readonly string[]): number | Promise<number> {
     });
   }
   if (command === 'install') {
-    return install(rest, {
+    const installIo = {
       cwd: process.cwd(),
       env: process.env,
       home: homedir(),
       ...(process.stdin.isTTY && process.stdout.isTTY ? { chooseHosts: chooseInstallHosts } : {}),
       ...(process.stdin.isTTY && process.stdout.isTTY ? { chooseConsent: chooseInstallConsent } : {}),
+      prepareLocalPermission: async (context: Parameters<NonNullable<import('./commands/install.js').InstallIo['prepareLocalPermission']>>[0]) => {
+        if (!context.hosts.includes('codex-cli')) {
+          throw new Error('only the reviewed Windows Codex CLI candidate is eligible for local permission setup');
+        }
+        return prepareWindowsInstallFromHost(context, {
+          home: homedir(),
+          packageRoot: fileURLToPath(new URL('../', import.meta.url)),
+          knownTempRoots: [realpathSync.native(tmpdir())],
+        });
+      },
       out: (line) => process.stdout.write(`${line}\n`),
       err: (line) => process.stderr.write(`${line}\n`),
-    });
+    } satisfies import('./commands/install.js').InstallIo;
+    return install(rest, installIo);
   }
   if (command === 'doctor') {
     return doctorCommand(rest, { cwd: process.cwd(),

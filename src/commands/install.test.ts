@@ -16,6 +16,7 @@ import type { ProtectedCapability } from '../mcp/registration.js';
 import type { CheckoutEdit, LocalCheckoutVerification } from '../install/checkout-journal.js';
 import type { LocalPermissionVerificationRequest } from '../install/local-permissions.js';
 import { planConfigIgnore, planLocalCodexConfig } from '../install/codex-config.js';
+import { PermissionPlanningConflict } from '../install/local-permission-assembly.js';
 
 const E2E_TIMEOUT = 60_000;
 
@@ -620,6 +621,31 @@ describe('install: explicit hosts and incomplete Codex setup', () => {
     expect(consentCalls).toBe(0);
     expect(s.tree()).toEqual([...AGENTS_SKILLS, '.detent/manifest.json', '.gitignore', 'AGENTS.md', 'detent.json']);
     expect(s.out().join('\n')).toContain('permission proposal checkout root differs from the selected checkout');
+  }, E2E_TIMEOUT);
+  test('pending recovery runs without consent and does not fall through to ordinary delivery', async () => {
+    const s = setup();
+    let consentCalls = 0;
+    const status = await s.run(['--agents', '--hosts', 'codex-cli'], s.repo, undefined, {
+      prepareLocalPermission: async () => ({ decision: 'recover' as const, run: async () => ({
+        status: 'needs-action' as const, kind: 'pending-resumption' as const, reason: 'pending intent needs review',
+        proposalHash: 'a'.repeat(64), package: { generation: '12345678-1234-4123-8123-123456789abc', reused: true }, record: {} as never,
+      }) }),
+      chooseConsent: async () => { consentCalls++; return true; },
+    });
+    expect(status).toBe(6);
+    expect(consentCalls).toBe(0);
+    expect(s.tree()).toEqual([]);
+    expect(s.out().join('\n')).toContain('permission recovery incomplete');
+  }, E2E_TIMEOUT);
+  test('permission planning conflicts exit 4 before ordinary delivery writes', async () => {
+    const s = setup();
+    const before = s.snapshot();
+    const status = await s.run(['--agents', '--hosts', 'codex-cli'], s.repo, undefined, {
+      prepareLocalPermission: async () => { throw new PermissionPlanningConflict('foreign Codex namespace'); },
+    });
+    expect(status).toBe(4);
+    expect(s.snapshot()).toEqual(before);
+    expect(s.err().join('\n')).toContain('foreign Codex namespace');
   }, E2E_TIMEOUT);
   test('non-TTY ask saves an exact post-delivery proposal that direct apply activates; reuse needs no prompt', async () => {
     const s = setup();

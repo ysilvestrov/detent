@@ -15,6 +15,10 @@ import { verifyLocalPermissionTarget } from './local-verification.js';
 type BeforeImages = Readonly<Record<string, Buffer | null>>;
 type SuccessfulPlan = Extract<InstallPermissionContext['plan'], { ok: true }>;
 
+export class PermissionPlanningConflict extends Error {
+  constructor(reason: string) { super(reason); this.name = 'PermissionPlanningConflict'; }
+}
+
 export type LocalPermissionRefreshContext = Readonly<{
   context: InstallPermissionContext;
   record: ProtectedRecord | null;
@@ -67,7 +71,10 @@ export function deriveLocalPermissionPin(dataRoot: string, binding: ProjectBindi
 }
 
 function checkedPlan(planned: ReturnType<typeof planLocalPermissionProposal>): LocalPermissionPlanSuccess {
-  if (!planned.ok) throw new Error(planned.reason);
+  if (!planned.ok) {
+    if (planned.kind === 'conflict') throw new PermissionPlanningConflict(planned.reason);
+    throw new Error(planned.reason);
+  }
   return planned;
 }
 
