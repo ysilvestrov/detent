@@ -2,11 +2,12 @@
 // project and `home`, plans everything first (src/install/plan.ts), and writes only when the
 // plan has no conflict: exit 4 means nothing at all was written. Nothing is ever deleted.
 import { spawnSync } from 'node:child_process';
-import { constants, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { constants, closeSync, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { INSTALL_HOSTS, TARGETS, parseInstallArgs, type InstallHost, type InstallOptions, type Target } from '../install/args.js';
-import { MANIFEST_PATH } from '../install/manifest.js';
+import { MANIFEST_PATH, parseManifest } from '../install/manifest.js';
 import { DETENT_JSON_PATH, GITIGNORE_PATH, planInstall, plannedPaths, type Action } from '../install/plan.js';
 import { detectSuperpowers, detentPluginEnabled, type SuperpowersFinding } from '../install/superpowers.js';
 import { runLocalPermissionTransaction, type LocalPermissionTransactionDeps, type LocalPermissionTransactionInput, type PermissionConsentRequest } from '../install/local-permissions.js';
@@ -32,6 +33,7 @@ export interface InstallIo {
   prepareLocalPermission?: (context: InstallPermissionContext) => Promise<{
     input: LocalPermissionTransactionInput;
     deps: Omit<LocalPermissionTransactionDeps, 'authorize'>;
+    decision?: 'fresh' | 'reuse';
   }>;
   chooseConsent?: (request: InstallConsentPresentation) => Promise<boolean>;
 }
@@ -41,6 +43,7 @@ export type InstallPermissionContext = Readonly<{
   plan: Extract<ReturnType<typeof planInstall>, { ok: true }>;
   before: Readonly<Record<string, Buffer | null>>;
   applyProposal?: Readonly<{ bytes: Buffer; sha256: string; generationHint: string }>;
+  generationHint?: string;
 }>;
 export type InstallConsentPresentation = Readonly<PermissionConsentRequest & {
   details: readonly string[];
@@ -143,6 +146,50 @@ function readApplyProposal(path: string, cwd: string, expectedHash: string): { b
   const generationHint = permissionProposalGenerationHint(bytes, expectedHash);
   if (generationHint === null) throw new Error('proposal hash or generation hint is invalid');
   return { bytes, sha256: expectedHash, generationHint };
+}
+
+function saveDeferredProposal(checkout: string, bytes: Buffer): string {
+  const tempBase = realpathSync.native(tmpdir());
+  const isInside = (parent: string, candidate: string) => {
+    const child = relative(parent, candidate);
+    return child === '' || (!isAbsolute(child) && child !== '..' && !child.startsWith(`..${sep}`));
+  };
+  if (isInside(checkout, tempBase)) throw new Error('operating-system temporary directory is inside the project checkout');
+  const directory = mkdtempSync(join(tempBase, 'detent-proposal-'));
+  const dirStat = lstatSync(directory, { bigint: true });
+  if (!dirStat.isDirectory() || dirStat.isSymbolicLink() || realpathSync.native(directory) !== directory
+    || (process.platform !== 'win32' && (dirStat.mode & 0o077n) !== 0n) || isInside(checkout, directory)) {
+    throw new Error('proposal directory is not private, canonical, and outside the project checkout');
+  }
+  const file = join(directory, 'proposal.json');
+  const fd = openSync(file, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), 0o600);
+  try {
+    const stat = fstatSync(fd, { bigint: true });
+    if (!stat.isFile() || stat.nlink !== 1n || (process.platform !== 'win32' && (stat.mode & 0o077n) !== 0n)) {
+      throw new Error('proposal file permissions or identity are unsafe');
+    }
+    writeFileSync(fd, bytes);
+    fsyncSync(fd);
+    const after = lstatSync(file, { bigint: true });
+    if (after.dev !== stat.dev || after.ino !== stat.ino || after.isSymbolicLink() || realpathSync.native(file) !== file) {
+      throw new Error('proposal file identity changed while writing');
+    }
+    return file;
+  } finally { closeSync(fd); }
+}
+
+function shellQuote(value: string): string {
+  return process.platform === 'win32'
+    ? `'${value.replace(/'/g, "''")}'`
+    : `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+function applyCommand(path: string, hash: string, opts: InstallOptions, hosts: readonly InstallHost[]): string {
+  const args = ['install'];
+  for (const target of opts.targets) args.push(`--${target}`);
+  if (opts.superpowers !== undefined) args.push('--superpowers', opts.superpowers);
+  args.push('--hosts', hosts.join(','), '--permissions', 'apply', '--proposal', path, '--expect-hash', hash);
+  return `detent ${args[0]} ${args.slice(1).map(shellQuote).join(' ')}`;
 }
 
 function consentDetails(input: LocalPermissionTransactionInput, beforeImages: Readonly<Record<string, Buffer | null>>): string[] {
@@ -364,6 +411,46 @@ function prepareDelivery(root: string, home: string, opts: InstallOptions) {
   return { plan: planInstall(input), superpowers, pluginEnabled: detentPluginEnabled(projectClaudeSettings), before };
 }
 
+export type InstalledDeliveryInspection = Readonly<{ filesInstalled: boolean; reasons: readonly string[]; targets?: readonly Target[] }>;
+
+/** Read-only package-plan check for doctor. It runs no Git command, model, or write. */
+export function inspectInstalledDelivery(root: string, home: string, requestedTargets?: readonly Target[]): InstalledDeliveryInspection {
+  let targets = requestedTargets;
+  if (targets === undefined) {
+    let text: string | null;
+    try { text = readOrNull(onDisk(root, MANIFEST_PATH)); }
+    catch (error) { return { filesInstalled: false, reasons: [`cannot read ${MANIFEST_PATH}: ${messageOf(error)}`] }; }
+    if (text === null) return { filesInstalled: false, reasons: [`${MANIFEST_PATH} is missing; installed target selection is unknown`] };
+    const parsed = parseManifest(text);
+    if (!parsed.ok) return { filesInstalled: false, reasons: [parsed.error] };
+    const files = Object.keys(parsed.manifest.files);
+    const blocks = Object.keys(parsed.manifest.blocks);
+    const inferred: Target[] = [];
+    if (files.some(path => path.startsWith('.agents/skills/')) || blocks.includes('AGENTS.md')) inferred.push('agents');
+    if (files.some(path => path.startsWith('.claude/skills/')) || blocks.includes('CLAUDE.md')) inferred.push('claude');
+    if (inferred.length === 0) return { filesInstalled: false, reasons: [`${MANIFEST_PATH} does not identify an installed Claude or Agents target`] };
+    targets = inferred;
+  }
+  if (targets.length === 0 || targets.some(target => !TARGETS.includes(target))) {
+    return { filesInstalled: false, reasons: ['installed target selection is empty or invalid'] };
+  }
+  const selectedTargets = TARGETS.filter(target => targets?.includes(target));
+  try {
+    const result = prepareDelivery(root, home, { targets: selectedTargets, dryRun: true, permissions: 'skip' });
+    if (!result.plan.ok) {
+      if ('error' in result.plan) return { filesInstalled: false, reasons: [result.plan.error], targets: selectedTargets };
+      return { filesInstalled: false, reasons: result.plan.conflicts.map(conflict => `${conflict.path}: ${conflict.reason}`), targets: selectedTargets };
+    }
+    const pending = result.plan.actions.filter(action => action.kind !== 'unchanged')
+      .map(action => `${action.kind} ${action.path}`);
+    return pending.length === 0
+      ? { filesInstalled: true, reasons: [], targets: selectedTargets }
+      : { filesInstalled: false, reasons: pending, targets: selectedTargets };
+  } catch (error) {
+    return { filesInstalled: false, reasons: [messageOf(error)], targets: selectedTargets };
+  }
+}
+
 export async function install(argv: readonly string[], io: InstallIo): Promise<number> {
   const fail = (code: number, message: string): number => {
     io.err(`install: ${message}`);
@@ -451,10 +538,12 @@ export async function install(argv: readonly string[], io: InstallIo): Promise<n
     return EXIT.ok;
   }
   let permissionIssue: string | null = null;
+  let deferredGenerationHint: string | null = null;
   let permissionAwaited = false;
+  let permissionTransactionLaunched = false;
   let transactionConsentGranted = false;
-  if (codexRequested && (opts.permissions === 'ask' || opts.permissions === 'apply')
-    && io.prepareLocalPermission !== undefined && io.chooseConsent !== undefined) {
+  if (codexRequested && (opts.permissions === 'ask' || (opts.permissions === 'apply' && io.chooseConsent !== undefined))
+    && io.prepareLocalPermission !== undefined) {
     try {
       permissionAwaited = true;
       const applyProposal = opts.permissions === 'apply'
@@ -466,38 +555,50 @@ export async function install(argv: readonly string[], io: InstallIo): Promise<n
         ...(applyProposal === undefined ? {} : { applyProposal }) };
       const prepared = await io.prepareLocalPermission(context);
       validateDeliveryBaselines({ ...context, before: sealedBefore }, prepared.input);
+      const mode = prepared.decision === 'reuse' ? 'reuse' : 'fresh';
+      if (mode === 'reuse' && opts.permissions !== 'ask') throw new Error('reuse is available only for ordinary ask mode');
       if (applyProposal !== undefined) {
         if (prepared.input.proposal.generationPlan.generation !== applyProposal.generationHint
           || !matchesPermissionProposal(applyProposal.bytes, applyProposal.sha256, buildPermissionProposal(prepared.input.proposal))) {
           return fail(EXIT.conflict, 'saved permission proposal is stale; nothing written');
         }
       }
-      const result = await runLocalPermissionTransaction(prepared.input, {
-        ...prepared.deps,
-        authorize: async request => {
-          const approved = await io.chooseConsent!({ ...request, details: consentDetails(prepared.input, sealedBefore) });
-          transactionConsentGranted = approved === true;
-          return approved;
-        },
-      });
-      if (result.status === 'active') {
-        io.out(`${hosts.filter(host => host !== 'agy').join(',')}: local permission configured; start a new client session in this checkout; native policy and live review remain unverified`);
-        if (hosts.includes('agy')) io.out(AGY_MANUAL);
-        return EXIT.ok;
+      if (mode === 'reuse' && prepared.input.proposal.generationPlan.kind !== 'reuse') {
+        throw new Error('reuse decision requires a current reuse generation plan');
       }
-      if (result.status !== 'refused') {
-        const detail = result.status === 'pending'
-          ? `${result.reason}; config may have changed: ${result.configMayHaveChanged}`
-          : result.status === 'stale' || result.status === 'needs-action'
-            ? `${result.reason}; no checkout journal changes committed, though the protected generation may have been published`
-            : `lock busy: ${result.lock}; no checkout journal changes committed, though the protected generation may have been published`;
-        io.out(`${hosts.filter(host => host !== 'agy').join(',')}: permission setup incomplete (${result.status}: ${detail}); runtime and live review unverified`);
-        if (result.status === 'stale' && opts.permissions === 'apply') return fail(EXIT.conflict, `${result.reason}; no checkout journal changes committed, though the protected generation may have been published`);
-        return EXIT.incomplete;
+      if (mode === 'fresh' && io.chooseConsent === undefined) {
+        permissionIssue = 'validated proposal available, but direct TTY consent is required; no permission granted';
+        deferredGenerationHint = prepared.input.proposal.generationPlan.generation;
+      } else {
+        permissionTransactionLaunched = true;
+        const result = await runLocalPermissionTransaction(prepared.input, {
+          ...prepared.deps,
+          authorize: async request => {
+            if (mode === 'reuse') return false;
+            const approved = await io.chooseConsent!({ ...request, details: consentDetails(prepared.input, sealedBefore) });
+            transactionConsentGranted = approved === true;
+            return approved;
+          },
+        }, mode);
+        if (result.status === 'active') {
+          io.out(`${hosts.filter(host => host !== 'agy').join(',')}: local permission configured; start a new client session in this checkout; native policy and live review remain unverified`);
+          if (hosts.includes('agy')) io.out(AGY_MANUAL);
+          return EXIT.ok;
+        }
+        if (result.status !== 'refused') {
+          const detail = result.status === 'pending'
+            ? `${result.reason}; config may have changed: ${result.configMayHaveChanged}`
+            : result.status === 'stale' || result.status === 'needs-action'
+              ? `${result.reason}; no checkout journal changes committed, though the protected generation may have been published`
+              : `lock busy: ${result.lock}; no checkout journal changes committed, though the protected generation may have been published`;
+          io.out(`${hosts.filter(host => host !== 'agy').join(',')}: permission setup incomplete (${result.status}: ${detail}); runtime and live review unverified`);
+          if (result.status === 'stale' && opts.permissions === 'apply') return fail(EXIT.conflict, `${result.reason}; no checkout journal changes committed, though the protected generation may have been published`);
+          return EXIT.incomplete;
+        }
+        permissionIssue = opts.permissions === 'apply' ? 'consent refused; nothing written' : 'consent declined; no permission granted';
       }
-      permissionIssue = opts.permissions === 'apply' ? 'consent refused; nothing written' : 'consent declined; no permission granted';
     } catch (error) {
-      if (transactionConsentGranted) {
+      if (transactionConsentGranted || permissionTransactionLaunched) {
         return fail(EXIT.incomplete, `permission transaction failed after direct consent: ${messageOf(error)}; protected runtime or checkout state may have changed, inspect before retrying`);
       }
       if (opts.permissions === 'apply') return fail(EXIT.conflict, `permission proposal is stale or unavailable: ${messageOf(error)}; nothing written`);
@@ -535,6 +636,55 @@ export async function install(argv: readonly string[], io: InstallIo): Promise<n
       writeFileSync(file, a.content, 'utf8');
     } catch (error) {
       return fail(EXIT.usage, `writing ${a.path} failed: ${messageOf(error)}`);
+    }
+  }
+  if (deferredGenerationHint !== null && io.prepareLocalPermission !== undefined) {
+    try {
+      const refreshed = preflight(true);
+      if (typeof refreshed === 'number') return refreshed;
+      delivery = refreshed;
+      plan = delivery.plan;
+      superpowers = delivery.superpowers;
+      delivery.before[CODEX_CONFIG_PATH] = readPermissionConfig(root);
+      const before = Object.freeze(Object.fromEntries(Object.entries(delivery.before)
+        .map(([path, bytes]) => [path, bytes === null ? null : Buffer.from(bytes)])));
+      const context: InstallPermissionContext = { root, opts, hosts, plan, before,
+        generationHint: deferredGenerationHint };
+      const prepared = await io.prepareLocalPermission(context);
+      validateDeliveryBaselines(context, prepared.input);
+      if (prepared.decision === 'reuse') {
+        if (prepared.input.proposal.generationPlan.kind !== 'reuse') throw new Error('reuse decision requires a current reuse generation plan');
+        const result = await runLocalPermissionTransaction(prepared.input, {
+          ...prepared.deps, authorize: async () => false,
+        }, 'reuse');
+        if (result.status === 'active') {
+          io.out(`${hosts.filter(host => host !== 'agy').join(',')}: local permission configured; start a new client session in this checkout; native policy and live review remain unverified`);
+          if (hosts.includes('agy')) io.out(AGY_MANUAL);
+          return EXIT.ok;
+        }
+        const detail = result.status === 'pending'
+          ? `${result.reason}; config may have changed: ${result.configMayHaveChanged}`
+          : result.status === 'stale' || result.status === 'needs-action'
+            ? result.reason
+            : result.status === 'busy' ? `lock busy: ${result.lock}` : 'reuse was refused';
+        io.out(`${hosts.filter(host => host !== 'agy').join(',')}: permission setup incomplete (${result.status}: ${detail}); runtime and live review unverified`);
+        return EXIT.incomplete;
+      }
+      const current = buildPermissionProposal(prepared.input.proposal);
+      if (current.steps.length !== prepared.input.proposal.edits.length
+        || prepared.input.proposal.generationPlan.generation !== deferredGenerationHint) {
+        throw new Error('post-delivery proposal does not match the fresh generation hint');
+      }
+      const proposalPath = saveDeferredProposal(root, current.bytes);
+      io.out(`permission proposal saved: ${proposalPath}`);
+      io.out(`proposal sha256: ${current.sha256}`);
+      io.out(`apply this exact proposal in a TTY: ${applyCommand(proposalPath, current.sha256, opts, hosts)}`);
+      if (hosts.includes('agy')) io.out(AGY_MANUAL);
+      return EXIT.incomplete;
+    } catch (error) {
+      io.out(`${hosts.filter(host => host !== 'agy').join(',')}: files delivered; permission setup incomplete (could not save an exact post-delivery proposal: ${messageOf(error)}); no permission granted`);
+      if (hosts.includes('agy')) io.out(AGY_MANUAL);
+      return EXIT.incomplete;
     }
   }
   if (permissionIssue !== null) {
