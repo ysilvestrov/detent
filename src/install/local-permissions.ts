@@ -1,5 +1,5 @@
 import type { ProtectedCapability } from '../mcp/registration.js';
-import type { RuntimeSnapshot } from '../runtime/contract.js';
+import { sha256, type RuntimeSnapshot } from '../runtime/contract.js';
 import { checkoutWasRevoked, scopeHashFor, type ProjectBinding, type ProtectedRecord, type Scope } from '../runtime/project-record.js';
 import { projectRegistrationPath, withProjectWriter } from '../runtime/project-writer.js';
 import { verifyProtectedGeneration, withProtectedPackageLock, type ProtectedGenerationPlan } from '../runtime/store.js';
@@ -35,8 +35,10 @@ export type LocalPermissionRecheckContext = Readonly<{
 }>;
 
 export type LocalPermissionRecheck =
-  | { status: 'fresh'; proposal: PermissionProposalInput }
+  | { status: 'fresh'; proposal: PermissionProposalInput; decision?: 'needs-fresh' | 'restoration' | 'reuse' }
   | { status: 'stale'; reason: string };
+
+export type LocalPermissionMode = 'fresh' | 'reuse';
 
 export type LocalPermissionVerificationRequest = Readonly<{
   target: LocalCheckoutTarget;
@@ -166,7 +168,7 @@ function verificationRequest(target: LocalCheckoutTarget, proposal: PermissionPr
 }
 
 function exactActive(record: ProtectedRecord | null, proposal: PermissionProposalInput): boolean {
-  if (record === null) return false;
+  if (record === null || !record.enabled) return false;
   const tree = record.worktrees.find(item => item.root === proposal.root && item.state === 'active'
     && item.version === proposal.capability.version && item.digest === proposal.capability.digest);
   if (!tree) return false;
@@ -177,7 +179,21 @@ function exactActive(record: ProtectedRecord | null, proposal: PermissionProposa
   const receipt = record.checkoutReceipts.find(item => item.root === proposal.root);
   return activeScope !== undefined && receipt !== undefined && receipt.pin.version === proposal.capability.version
     && receipt.pin.digest === proposal.capability.digest && receipt.pin.generation === proposal.generationPlan.generation
-    && receipt.pin.nodeExecutable === proposal.pin.node && receipt.scopeHash === scopeHash;
+    && receipt.pin.nodeExecutable === proposal.pin.node && receipt.scopeHash === scopeHash
+    && receipt.verificationKind === 'local-file';
+}
+
+function exactCurrentScope(record: ProtectedRecord | null, proposal: PermissionProposalInput): boolean {
+  if (!record?.enabled || checkoutWasRevoked(record, proposal.root)) return false;
+  const wanted = scopeHashFor(proposal.binding, proposal.capability, proposal.scope);
+  return record.scopes.some(item => item.version === proposal.capability.version && item.digest === proposal.capability.digest
+    && item.scopeHash === wanted && item.setupPolicy === 'local-config-v1'
+    && item.nodeExecutable === proposal.scope.nodeExecutable);
+}
+
+function unchangedEdits(proposal: PermissionProposalInput): boolean {
+  return proposal.edits.every(edit => edit.after !== null && edit.beforeHash !== null
+    && edit.beforeHash === sha256(edit.after));
 }
 
 /**
@@ -185,7 +201,7 @@ function exactActive(record: ProtectedRecord | null, proposal: PermissionProposa
  * does not discover paths, infer terminal consent, or replace local proof.
  */
 export async function runLocalPermissionTransaction(input: LocalPermissionTransactionInput,
-  deps: LocalPermissionTransactionDeps): Promise<LocalPermissionTransactionResult> {
+  deps: LocalPermissionTransactionDeps, mode: LocalPermissionMode = 'fresh'): Promise<LocalPermissionTransactionResult> {
   const dataRoot = input.dataRoot;
   const snapshot = copySnapshot(input.snapshot);
   const capturedInput = copyProposalInput(input.proposal);
@@ -194,8 +210,15 @@ export async function runLocalPermissionTransaction(input: LocalPermissionTransa
     throw new Error('local permission runtime snapshot differs from the proposed capability');
   }
   const captured = buildPermissionProposal(capturedInput);
-  const approved = await deps.authorize(Object.freeze({ bytes: Buffer.from(captured.bytes), sha256: captured.sha256 }));
-  if (approved !== true) return { status: 'refused', proposalHash: captured.sha256 };
+  if (mode === 'reuse') {
+    const plan = capturedInput.generationPlan;
+    if (plan.kind !== 'reuse' || plan.previousGeneration === null || plan.generation !== plan.previousGeneration) {
+      return { status: 'refused', proposalHash: captured.sha256 };
+    }
+  } else {
+    const approved = await deps.authorize(Object.freeze({ bytes: Buffer.from(captured.bytes), sha256: captured.sha256 }));
+    if (approved !== true) return { status: 'refused', proposalHash: captured.sha256 };
+  }
 
   await deps.prepareDataRoot(dataRoot);
   const packageLock = await withProtectedPackageLock(dataRoot,
@@ -238,6 +261,9 @@ export async function runLocalPermissionTransaction(input: LocalPermissionTransa
           proposalHash: captured.sha256, package: published,
         } as const;
       }
+      if (mode === 'reuse' && rebuilt.decision !== 'reuse') {
+        return { status: 'stale', reason: 'fresh planner did not confirm current-scope reuse', proposalHash: captured.sha256, package: published } as const;
+      }
     } catch (error) {
       return { status: 'stale', reason: reason(error), proposalHash: captured.sha256, package: published } as const;
     }
@@ -247,6 +273,49 @@ export async function runLocalPermissionTransaction(input: LocalPermissionTransa
         status: 'needs-action', kind: 'pending-resumption', reason: 'pending checkout transaction requires the resumption path',
         proposalHash: captured.sha256, package: published, record,
       } as const;
+    }
+    if (mode === 'reuse') {
+      if (published.reused !== true || !exactCurrentScope(record, freshInput)) {
+        return { status: 'stale', reason: 'current protected scope cannot authorize checkout reuse', proposalHash: captured.sha256, package: published } as const;
+      }
+      if (exactActive(record, freshInput)) {
+        const receipt = record!.checkoutReceipts.find(item => item.root === freshInput.root)!;
+        const configHash = freshInput.observed.find(item => item.path === '.codex/config.toml')?.sha256;
+        if (!unchangedEdits(freshInput) || configHash === undefined || configHash === null) {
+          return { status: 'stale', reason: 'active checkout is not an unchanged exact proposal', proposalHash: captured.sha256, package: published } as const;
+        }
+        const target: LocalCheckoutTarget = { phase: 'after-config', root: freshInput.root,
+          transactionId: receipt.transactionId, configHash };
+        try {
+          const verified = await deps.verifyLocal(verificationRequest(target, freshInput, generationDirectory, captured.sha256));
+          if (verified.kind !== 'local-file' || verified.root !== target.root || verified.transactionId !== target.transactionId
+            || verified.configHash !== target.configHash) {
+            return { status: 'stale', reason: 'local active-checkout verification did not match its receipt', proposalHash: captured.sha256, package: published } as const;
+          }
+          writer.assertCurrent(freshInput.expectedRevision);
+          const currentRecord = writer.read();
+          const finalRecheck = await deps.rebuildUnderProjectLock(Object.freeze({
+            record: currentRecord === null ? null : structuredClone(currentRecord),
+            proposalHash: captured.sha256,
+            published: Object.freeze({ generation: published.generation, directory: generationDirectory }),
+          }));
+          if (finalRecheck.status !== 'fresh' || finalRecheck.decision !== 'reuse'
+            || !matchesPermissionProposal(captured.bytes, captured.sha256, buildPermissionProposal(copyProposalInput(finalRecheck.proposal)))) {
+            return { status: 'stale', reason: finalRecheck.status === 'stale' ? finalRecheck.reason
+              : 'checkout proposal drifted during active local verification', proposalHash: captured.sha256, package: published } as const;
+          }
+          writer.assertCurrent(freshInput.expectedRevision);
+          const unchanged = writer.activate(freshInput.expectedRevision as number, freshInput.root);
+          if (unchanged.revision !== freshInput.expectedRevision) throw new Error('read-only active verification changed protected revision');
+          return { status: 'active', proposalHash: captured.sha256, package: published, record: unchanged } as const;
+        } catch (error) {
+          return { status: 'stale', reason: reason(error), proposalHash: captured.sha256, package: published } as const;
+        }
+      }
+      if (record?.checkoutReceipts.some(item => item.root === freshInput.root)
+        || record?.worktrees.some(item => item.root === freshInput.root)) {
+        return { status: 'stale', reason: 'existing non-active checkout cannot use linked-checkout reuse', proposalHash: captured.sha256, package: published } as const;
+      }
     }
     if (exactActive(record, freshInput)) {
       return {
@@ -264,7 +333,7 @@ export async function runLocalPermissionTransaction(input: LocalPermissionTransa
     let prepared: ProtectedRecord;
     try {
       prepared = writer.prepare(freshInput.expectedRevision, freshInput.root, freshInput.capability,
-        freshInput.scope, consent, checkout);
+        freshInput.scope, mode === 'reuse' ? undefined : consent, checkout);
     } catch (error) {
       return { status: 'stale', reason: reason(error), proposalHash: captured.sha256, package: published } as const;
     }
