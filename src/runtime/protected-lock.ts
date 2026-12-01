@@ -114,22 +114,35 @@ function confirmedDead(pid: number): boolean {
   catch (error) { return (error as NodeJS.ErrnoException).code === 'ESRCH'; }
 }
 
-function abandon(root: string, rel: string, held: Snapshot): void {
+async function abandon(root: string, rel: string, held: Snapshot, deadline: number): Promise<void> {
   // Keep the temporary outside the published slot: its only member is always owner.json.
   const temporary = `${rel}.abandon-${randomUUID()}.tmp`;
   const bytes = JSON.stringify({ ...held.owner, state: 'abandoned' });
   const path = protectedPath(root, temporary);
   writeFileSync(path, bytes, { flag: 'wx' });
   try {
-    if (!same(snapshot(root, rel), held.bytes)) return;
-    const destination = protectedPath(root, `${rel}/owner.json`);
-    const source = protectedPath(root, temporary);
-    if (!same(snapshot(root, rel), held.bytes)) return;
-    try { renameSync(source, destination); }
-    catch (error) {
-      // Windows may reject a simultaneous replacement after the other recoverer wins.
-      // Accept only that proven transition; unchanged held state still reports the I/O error.
-      if (!same(snapshot(root, rel), bytes)) throw error;
+    while (true) {
+      if (!same(snapshot(root, rel), held.bytes)) return;
+      const destination = protectedPath(root, `${rel}/owner.json`);
+      const source = protectedPath(root, temporary);
+      try {
+        renameSync(source, destination);
+        return;
+      } catch (error) {
+        // Windows may reject a simultaneous replacement while the other recoverer
+        // is publishing abandonment. Retry only while the exact dead owner remains;
+        // all other access errors retain their original failure semantics.
+        const code = (error as NodeJS.ErrnoException).code;
+        if (!['EPERM', 'EACCES'].includes(code ?? '')) throw error;
+        const current = snapshot(root, rel);
+        if (current !== RETRY && !same(current, held.bytes)) return;
+        const remaining = deadline - performance.now();
+        if (remaining <= 0) throw error;
+        await new Promise<void>(done => setTimeout(done, Math.min(50, remaining)));
+        // The wait crosses a handoff boundary: do not issue a late rename, and
+        // do not rely on the paths or liveness observed before it.
+        if (performance.now() >= deadline || !confirmedDead(held.owner.pid)) throw error;
+      }
     }
   } finally {
     try {
@@ -165,7 +178,7 @@ export async function withProtectedLock<T>(dataRoot: string, target: LockTarget,
     }
     if (current) {
       if (confirmedDead(current.owner.pid)) {
-        abandon(dataRoot, rel, current);
+        await abandon(dataRoot, rel, current, deadline);
         continue;
       }
     } else {
