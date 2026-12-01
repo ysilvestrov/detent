@@ -278,6 +278,42 @@ test('rechecks the exact held owner after ESRCH before persisting abandonment', 
   expect(readdirSync(join(base, 'locks'))).toEqual(['packages']);
 });
 
+test('re-observes a dead held owner after transient Windows EPERM while the competing recovery publishes abandonment', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'performance'] });
+  const base = root();
+  const deadPid = 2147483000;
+  const held = owner(deadPid, 'held');
+  const abandoned = owner(deadPid, 'abandoned');
+  putOwner(base, held);
+  vi.spyOn(process, 'kill').mockImplementationOnce(() => {
+    throw Object.assign(new Error('dead fixture owner'), { code: 'ESRCH' });
+  });
+  const originalRename = fs.renameSync;
+  let intercepted = false;
+  vi.spyOn(fs, 'renameSync').mockImplementation((source, destination) => {
+    if (!intercepted && destination === ownerPath(base) && String(source).includes('.abandon-')) {
+      intercepted = true;
+      setTimeout(() => writeFileSync(ownerPath(base), abandoned), 20);
+      throw Object.assign(new Error('destination replacement is temporarily denied'), { code: 'EPERM' });
+    }
+    originalRename(source, destination);
+  });
+  syncBuiltinESMExports();
+
+  const entered: string[] = [];
+  const task = withProtectedLock(base, packages, () => {
+    entered.push(readFileSync(ownerPath(base), 'utf8'));
+    return 'recovered';
+  }).then(value => ({ value }), error => ({ error: (error as Error).message }));
+  await vi.advanceTimersByTimeAsync(50);
+
+  expect(intercepted).toBe(true);
+  expect(await task).toEqual({ value: { status: 'ok', value: 'recovered' } });
+  expect(entered).toEqual([abandoned]);
+  expect(readFileSync(ownerPath(base), 'utf8')).toBe(abandoned);
+  expect(readdirSync(join(base, 'locks'))).toEqual(['packages']);
+});
+
 test('counts setup time toward the initial acquisition deadline', async () => {
   const base = root();
   const entered: string[] = [];
