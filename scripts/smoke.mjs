@@ -256,6 +256,70 @@ if (claudeOnlyDoctorReport.runtimeVerified !== 'not-required' || claudeOnlyDocto
   fail('doctor did not report Claude-only delivery as not-required and ready-local', claudeOnlyDoctor);
 }
 
+// Positive local-config acceptance fixture: use only the packed trusted assembly and the real
+// local verifier/journal. Static support is intentionally a test seam; no native profile or
+// provider is touched.
+const { install: packedInstall } = await import(pathToFileURL(join(installed, 'dist', 'commands', 'install.js')));
+const { createLocalPermissionPreparer } = await import(pathToFileURL(join(installed, 'dist', 'install', 'local-permission-assembly.js')));
+const { inspectCheckout } = await import(pathToFileURL(join(installed, 'dist', 'install', 'binding.js')));
+const { readProtectedProjectRecord } = await import(pathToFileURL(join(installed, 'dist', 'install', 'local-project-state.js')));
+
+const positiveRepo = join(base, 'positive-repo');
+const positiveDataRoot = join(base, 'positive-data');
+mkdirSync(join(positiveRepo, '.codex'), { recursive: true });
+mkdirSync(positiveDataRoot);
+step('git', ['init', '-q', '-b', 'main'], positiveRepo);
+step('git', ['config', 'user.name', 'Detent smoke'], positiveRepo);
+step('git', ['config', 'user.email', 'smoke@example.invalid'], positiveRepo);
+
+function findGitExecutable(repo) {
+  if (process.platform !== 'win32') return run('which', ['git'], repo).stdout.trim();
+  const execDir = run('git', ['--exec-path'], repo).stdout.trim();
+  const candidates = [
+    join(execDir, '..', '..', 'cmd', 'git.exe'),
+    join(execDir, '..', 'bin', 'git.exe'),
+    join(execDir, 'git.exe'),
+  ];
+  const found = candidates.find(path => existsSync(path));
+  if (found === undefined) fail('packed positive fixture could not locate canonical Git executable');
+  return realpathSync.native(found);
+}
+
+const positiveGit = findGitExecutable(positiveRepo);
+const positiveBinding = (await inspectCheckout(positiveRepo, positiveGit)).binding;
+const positiveSnapshot = snapshotPackage(installed);
+let consentCalls = 0;
+const positiveIo = {
+  cwd: positiveRepo, env: detentEnv, home,
+  out: line => process.stdout.write(`smoke: positive: ${line}\n`),
+  err: line => process.stderr.write(`smoke: positive error: ${line}\n`),
+  prepareLocalPermission: async context => {
+    const capability = { version: positiveSnapshot.contract.version, digest: positiveSnapshot.contract.digest,
+      reviewers: [{ provider: 'anthropic', id: 'claude', executable: process.execPath, model: 'claude-haiku-5-5' }] };
+    const scope = { consumerScope: 'codex-local-project', setupPolicy: 'local-config-v1', nodeExecutable: process.execPath };
+    const environment = {
+      root: positiveRepo, binding: positiveBinding, tracked: false, dataRoot: positiveDataRoot,
+      capability, scope, snapshot: positiveSnapshot,
+      readRecord: () => {
+        const found = readProtectedProjectRecord(positiveDataRoot, positiveBinding);
+        return found?.record ?? null;
+      },
+      refresh: async request => ({ plan: context.plan, before: context.before, tracked: false }),
+      support: async () => {},
+      prepareDataRoot: async () => { mkdirSync(positiveDataRoot, { recursive: true }); },
+    };
+    const prepared = await createLocalPermissionPreparer(environment)(context);
+    return prepared;
+  },
+  chooseConsent: async () => { consentCalls++; return true; },
+};
+const positiveArgs = ['--agents', '--hosts', 'codex-cli'];
+const positiveFirst = await packedInstall(positiveArgs, positiveIo);
+if (positiveFirst !== 0 || consentCalls !== 1) fail('packed positive install did not complete one-consent activation', { status: positiveFirst, stdout: '', stderr: '' });
+const positiveSecond = await packedInstall(positiveArgs, { ...positiveIo, chooseConsent: undefined });
+if (positiveSecond !== 0 || consentCalls !== 1) fail('packed positive install did not reuse the active protected scope without consent', { status: positiveSecond, stdout: '', stderr: '' });
+console.log('smoke: ok: packed positive local-config install and reuse');
+
 // A tracked config blocks intended configuration before ordinary delivery, while
 // skip and Antigravity do not intend a Codex config change.
 mkdirSync(join(claudeOnlyRepo, '.codex'));

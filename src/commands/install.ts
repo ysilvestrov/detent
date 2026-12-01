@@ -10,10 +10,11 @@ import { INSTALL_HOSTS, TARGETS, parseInstallArgs, type InstallHost, type Instal
 import { MANIFEST_PATH, parseManifest } from '../install/manifest.js';
 import { DETENT_JSON_PATH, GITIGNORE_PATH, planInstall, plannedPaths, type Action } from '../install/plan.js';
 import { detectSuperpowers, detentPluginEnabled, type SuperpowersFinding } from '../install/superpowers.js';
-import { runLocalPermissionTransaction, type LocalPermissionTransactionDeps, type LocalPermissionTransactionInput, type PermissionConsentRequest } from '../install/local-permissions.js';
+import { runLocalPermissionTransaction, type LocalPermissionRecoveryResult, type LocalPermissionTransactionDeps, type LocalPermissionTransactionInput, type PermissionConsentRequest } from '../install/local-permissions.js';
 import { buildPermissionProposal, matchesPermissionProposal, permissionProposalGenerationHint } from '../install/permission-proposal.js';
 import { planConfigIgnore } from '../install/codex-config.js';
 import { sha256 } from '../runtime/contract.js';
+import { PermissionPlanningConflict } from '../install/local-permission-assembly.js';
 
 export const EXIT = { ok: 0, usage: 2, conflict: 4, incomplete: 6 } as const;
 
@@ -30,13 +31,13 @@ export interface InstallIo {
   err: (line: string) => void; // conflicts, warnings and errors
   chooseHosts?: () => Promise<readonly InstallHost[] | null>;
   /** Internal validated installer assembly hook. Production discovery remains fail closed until available. */
-  prepareLocalPermission?: (context: InstallPermissionContext) => Promise<{
-    input: LocalPermissionTransactionInput;
-    deps: Omit<LocalPermissionTransactionDeps, 'authorize'>;
-    decision?: 'fresh' | 'reuse';
-  }>;
+  prepareLocalPermission?: (context: InstallPermissionContext) => Promise<InstallPermissionPreparation>;
   chooseConsent?: (request: InstallConsentPresentation) => Promise<boolean>;
 }
+
+export type InstallPermissionPreparation =
+  | { input: LocalPermissionTransactionInput; deps: Omit<LocalPermissionTransactionDeps, 'authorize'>; decision?: 'fresh' | 'reuse' }
+  | { decision: 'recover'; run: () => Promise<LocalPermissionRecoveryResult> };
 
 export type InstallPermissionContext = Readonly<{
   root: string; opts: InstallOptions; hosts: readonly InstallHost[];
@@ -413,6 +414,14 @@ function prepareDelivery(root: string, home: string, opts: InstallOptions) {
 
 export type InstalledDeliveryInspection = Readonly<{ filesInstalled: boolean; reasons: readonly string[]; targets?: readonly Target[] }>;
 
+/** Read-only checkout observation for the trusted Windows permission preparer. */
+export function observeInstallCheckout(root: string, home: string, opts: Pick<InstallOptions, 'targets' | 'superpowers'>) {
+  const observed = prepareDelivery(root, home, { ...opts, dryRun: true, permissions: 'skip' });
+  observed.before[CODEX_CONFIG_PATH] = readPermissionConfig(root);
+  // The trusted Windows preparer checks tracking with its verified, pinned Git.
+  return { ...observed, tracked: false };
+}
+
 /** Read-only package-plan check for doctor. It runs no Git command, model, or write. */
 export function inspectInstalledDelivery(root: string, home: string, requestedTargets?: readonly Target[]): InstalledDeliveryInspection {
   let targets = requestedTargets;
@@ -554,28 +563,43 @@ export async function install(argv: readonly string[], io: InstallIo): Promise<n
         Object.entries(sealedBefore).map(([path, bytes]) => [path, bytes === null ? null : Buffer.from(bytes)]))),
         ...(applyProposal === undefined ? {} : { applyProposal }) };
       const prepared = await io.prepareLocalPermission(context);
-      validateDeliveryBaselines({ ...context, before: sealedBefore }, prepared.input);
-      const mode = prepared.decision === 'reuse' ? 'reuse' : 'fresh';
+      if (prepared.decision === 'recover') {
+        if (opts.permissions !== 'ask' || applyProposal !== undefined) {
+          return fail(EXIT.conflict, 'pending permission recovery is available only in ordinary ask mode; nothing written');
+        }
+        const result = await prepared.run();
+        if (result.status === 'active') {
+          io.out(`${hosts.filter(host => host !== 'agy').join(',')}: local permission recovery completed; start a new client session in this checkout; native policy and live review remain unverified`);
+          if (hosts.includes('agy')) io.out(AGY_MANUAL);
+          return EXIT.ok;
+        }
+        const detail = 'reason' in result ? result.reason : result.status === 'busy' ? `lock busy: ${result.lock}` : 'recovery was incomplete';
+        io.out(`${hosts.filter(host => host !== 'agy').join(',')}: permission recovery incomplete (${result.status}: ${detail}); runtime and live review unverified`);
+        return EXIT.incomplete;
+      }
+      const standard = prepared as Exclude<InstallPermissionPreparation, { decision: 'recover' }>;
+      validateDeliveryBaselines({ ...context, before: sealedBefore }, standard.input);
+      const mode = standard.decision === 'reuse' ? 'reuse' : 'fresh';
       if (mode === 'reuse' && opts.permissions !== 'ask') throw new Error('reuse is available only for ordinary ask mode');
       if (applyProposal !== undefined) {
-        if (prepared.input.proposal.generationPlan.generation !== applyProposal.generationHint
-          || !matchesPermissionProposal(applyProposal.bytes, applyProposal.sha256, buildPermissionProposal(prepared.input.proposal))) {
+        if (standard.input.proposal.generationPlan.generation !== applyProposal.generationHint
+          || !matchesPermissionProposal(applyProposal.bytes, applyProposal.sha256, buildPermissionProposal(standard.input.proposal))) {
           return fail(EXIT.conflict, 'saved permission proposal is stale; nothing written');
         }
       }
-      if (mode === 'reuse' && prepared.input.proposal.generationPlan.kind !== 'reuse') {
+      if (mode === 'reuse' && standard.input.proposal.generationPlan.kind !== 'reuse') {
         throw new Error('reuse decision requires a current reuse generation plan');
       }
       if (mode === 'fresh' && io.chooseConsent === undefined) {
         permissionIssue = 'validated proposal available, but direct TTY consent is required; no permission granted';
-        deferredGenerationHint = prepared.input.proposal.generationPlan.generation;
+        deferredGenerationHint = standard.input.proposal.generationPlan.generation;
       } else {
         permissionTransactionLaunched = true;
-        const result = await runLocalPermissionTransaction(prepared.input, {
-          ...prepared.deps,
+        const result = await runLocalPermissionTransaction(standard.input, {
+          ...standard.deps,
           authorize: async request => {
             if (mode === 'reuse') return false;
-            const approved = await io.chooseConsent!({ ...request, details: consentDetails(prepared.input, sealedBefore) });
+            const approved = await io.chooseConsent!({ ...request, details: consentDetails(standard.input, sealedBefore) });
             transactionConsentGranted = approved === true;
             return approved;
           },
@@ -598,6 +622,9 @@ export async function install(argv: readonly string[], io: InstallIo): Promise<n
         permissionIssue = opts.permissions === 'apply' ? 'consent refused; nothing written' : 'consent declined; no permission granted';
       }
     } catch (error) {
+      if (!permissionTransactionLaunched && error instanceof PermissionPlanningConflict) {
+        return fail(EXIT.conflict, `${messageOf(error)}; nothing written`);
+      }
       if (transactionConsentGranted || permissionTransactionLaunched) {
         return fail(EXIT.incomplete, `permission transaction failed after direct consent: ${messageOf(error)}; protected runtime or checkout state may have changed, inspect before retrying`);
       }
@@ -623,7 +650,11 @@ export async function install(argv: readonly string[], io: InstallIo): Promise<n
     }
   }
   if (codexRequested && opts.permissions === 'ask' && (io.prepareLocalPermission === undefined || io.chooseConsent === undefined)) {
-    permissionIssue = 'validated runtime and checkout proposal assembly unavailable; no permission granted';
+    if (permissionIssue === null) {
+      permissionIssue = io.prepareLocalPermission === undefined
+        ? 'validated runtime and checkout proposal assembly unavailable; no permission granted'
+        : 'validated proposal available, but direct TTY consent is required; no permission granted';
+    }
   }
   if (opts.permissions === 'apply') return fail(EXIT.incomplete, 'permission proposal apply needs a supported assembly and direct TTY consent; nothing written');
 
@@ -651,11 +682,15 @@ export async function install(argv: readonly string[], io: InstallIo): Promise<n
       const context: InstallPermissionContext = { root, opts, hosts, plan, before,
         generationHint: deferredGenerationHint };
       const prepared = await io.prepareLocalPermission(context);
-      validateDeliveryBaselines(context, prepared.input);
-      if (prepared.decision === 'reuse') {
-        if (prepared.input.proposal.generationPlan.kind !== 'reuse') throw new Error('reuse decision requires a current reuse generation plan');
-        const result = await runLocalPermissionTransaction(prepared.input, {
-          ...prepared.deps, authorize: async () => false,
+      if (prepared.decision === 'recover') {
+        throw new Error('pending permission recovery appeared while awaiting a deferred proposal; rerun install to resume it');
+      }
+      const standard = prepared as Exclude<InstallPermissionPreparation, { decision: 'recover' }>;
+      validateDeliveryBaselines(context, standard.input);
+      if (standard.decision === 'reuse') {
+        if (standard.input.proposal.generationPlan.kind !== 'reuse') throw new Error('reuse decision requires a current reuse generation plan');
+        const result = await runLocalPermissionTransaction(standard.input, {
+          ...standard.deps, authorize: async () => false,
         }, 'reuse');
         if (result.status === 'active') {
           io.out(`${hosts.filter(host => host !== 'agy').join(',')}: local permission configured; start a new client session in this checkout; native policy and live review remain unverified`);
@@ -670,9 +705,9 @@ export async function install(argv: readonly string[], io: InstallIo): Promise<n
         io.out(`${hosts.filter(host => host !== 'agy').join(',')}: permission setup incomplete (${result.status}: ${detail}); runtime and live review unverified`);
         return EXIT.incomplete;
       }
-      const current = buildPermissionProposal(prepared.input.proposal);
-      if (current.steps.length !== prepared.input.proposal.edits.length
-        || prepared.input.proposal.generationPlan.generation !== deferredGenerationHint) {
+      const current = buildPermissionProposal(standard.input.proposal);
+      if (current.steps.length !== standard.input.proposal.edits.length
+        || standard.input.proposal.generationPlan.generation !== deferredGenerationHint) {
         throw new Error('post-delivery proposal does not match the fresh generation hint');
       }
       const proposalPath = saveDeferredProposal(root, current.bytes);
