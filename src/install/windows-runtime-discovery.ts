@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname, join, win32 } from 'node:path';
 import { WINDOWS_WORKSPACE_SUPPORT_EVIDENCE, type WindowsWorkspaceSupportEvidence } from './windows-profile-support.js';
 
@@ -11,6 +12,7 @@ export type WindowsRuntimeDiscoveryInput = Readonly<{
   env?: Readonly<Record<string, string | undefined>>;
   execPath?: string;
   path?: string;
+  home?: string;
   /** These roots are caller-supplied writable exclusions and must already exist. */
   checkoutRoots: readonly string[];
   gitRoots: readonly string[];
@@ -33,6 +35,7 @@ export type WindowsRuntimeDiscoveryResult =
 function fail(reason: string): never { throw new Error(reason); }
 function missing(error: unknown): boolean { return (error as NodeJS.ErrnoException).code === 'ENOENT'; }
 function lower(path: string): string { return win32.normalize(path).toLocaleLowerCase('en-US'); }
+function sameNativePath(left: string, right: string): boolean { return lower(left) === lower(right); }
 function inside(root: string, path: string): boolean {
   const relative = win32.relative(lower(root), lower(path));
   return relative === '' || (!win32.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..\\'));
@@ -50,16 +53,16 @@ function ordinary(path: string, label: string): void {
   }
 }
 
-function canonical(path: string, label: string, final: 'file' | 'directory'): void {
+function canonical(path: string, label: string, final: 'file' | 'directory'): string {
   ordinary(path, label);
-  if (realpathSync.native(win32.parse(path).root) !== win32.parse(path).root) fail(`${label} has a noncanonical volume root`);
+  if (!sameNativePath(realpathSync.native(win32.parse(path).root), win32.parse(path).root)) fail(`${label} has a noncanonical volume root`);
   let current = win32.parse(path).root;
   for (const [index, part] of path.slice(current.length).split('\\').entries()) {
     current = join(current, part);
     let stat;
     try { stat = lstatSync(current, { bigint: true }); }
     catch (error) { if (missing(error)) fail(`${label} is missing`); throw error; }
-    if (stat.isSymbolicLink() || realpathSync.native(current) !== current || stat.dev < 0n || stat.ino <= 0n) {
+    if (stat.isSymbolicLink() || !sameNativePath(realpathSync.native(current), current) || stat.dev < 0n || stat.ino <= 0n) {
       fail(`${label} is not a canonical native path`);
     }
     if (index < path.slice(win32.parse(path).root.length).split('\\').length - 1 && !stat.isDirectory()) fail(`${label} has a nondirectory ancestor`);
@@ -68,6 +71,7 @@ function canonical(path: string, label: string, final: 'file' | 'directory'): vo
       if (final === 'file' && (!stat.isFile() || stat.nlink !== 1n)) fail(`${label} is not a regular single-link file`);
     }
   }
+  return realpathSync.native(path);
 }
 
 function digest(path: string, expected: string, label: string): void {
@@ -93,16 +97,17 @@ function digest(path: string, expected: string, label: string): void {
     if (after.dev !== opened.dev || after.ino !== opened.ino || after.size !== opened.size
       || after.mtimeNs !== opened.mtimeNs || after.ctimeNs !== opened.ctimeNs
       || currentPath.dev !== opened.dev || currentPath.ino !== opened.ino || currentPath.nlink !== 1n
-      || realpathSync.native(path) !== path) fail(`${label} changed during checksum`);
+      || !sameNativePath(realpathSync.native(path), path)) fail(`${label} changed during checksum`);
   } finally { closeSync(fd); }
   if (hash.digest('hex') !== expected) fail(`${label} checksum does not match the reviewed release`);
 }
 
 function existingCandidate(path: string, label: string, expected: string, exclusions: readonly string[]): string | null {
-  try { canonical(path, label, 'file'); } catch (error) { if (missing(error) || / is missing$/u.test(String((error as Error).message))) return null; throw error; }
-  for (const root of exclusions) if (inside(root, path)) fail(`${label} is inside a checkout, Git, or temporary writable root`);
-  digest(path, expected, label);
-  return path;
+  let actual: string;
+  try { actual = canonical(path, label, 'file'); } catch (error) { if (missing(error) || / is missing$/u.test(String((error as Error).message))) return null; throw error; }
+  for (const root of exclusions) if (inside(root, actual)) fail(`${label} is inside a checkout, Git, or temporary writable root`);
+  digest(actual, expected, label);
+  return actual;
 }
 
 function discover(input: WindowsRuntimeDiscoveryInput): WindowsRuntimeDiscoveryResult {
@@ -111,36 +116,44 @@ function discover(input: WindowsRuntimeDiscoveryInput): WindowsRuntimeDiscoveryR
     const env = input.env ?? process.env;
     const localAppData = env.LOCALAPPDATA;
     if (!localAppData) fail('LOCALAPPDATA is unavailable');
-    canonical(localAppData, 'local application data root', 'directory');
-    const dataRoot = join(localAppData, 'detent');
+    const canonicalLocalAppData = canonical(localAppData, 'local application data root', 'directory');
+    const dataRoot = join(canonicalLocalAppData, 'detent');
     ordinary(dataRoot, 'protected data root');
     const exclusions = [...input.checkoutRoots, ...input.gitRoots, ...input.tempRoots];
     for (const [index, root] of exclusions.entries()) canonical(root, `writable exclusion ${index + 1}`, 'directory');
     const evidence = input.evidence ?? WINDOWS_WORKSPACE_SUPPORT_EVIDENCE;
-    const nodeExecutable = input.execPath ?? process.execPath;
-    for (const root of exclusions) if (inside(root, nodeExecutable)) fail('Node executable is inside a checkout, Git, or temporary writable root');
-    digest(nodeExecutable, evidence.nodeSha256, 'Node executable');
+    const nodeSpelling = input.execPath ?? process.execPath;
+    for (const root of exclusions) if (inside(root, nodeSpelling)) fail('Node executable is inside a checkout, Git, or temporary writable root');
+    digest(nodeSpelling, evidence.nodeSha256, 'Node executable');
+    const nodeExecutable = canonical(nodeSpelling, 'Node executable', 'file');
     const pathEntries = (input.path ?? env.PATH ?? '').split(';').filter(Boolean);
     const directories: string[] = [];
     for (const [index, entry] of pathEntries.entries()) {
       try {
         ordinary(entry, `PATH entry ${index + 1}`);
-        canonical(entry, `PATH entry ${index + 1}`, 'directory');
-        directories.push(entry);
+        directories.push(canonical(entry, `PATH entry ${index + 1}`, 'directory'));
       } catch {
         // PATH is ambient state: stale, malformed, or inaccessible unrelated
         // entries are ignored. Any selected executable is still checked below.
       }
     }
-    const find = (name: string, expected: string, label: string): string => {
+    const find = (name: string, expected: string, label: string): string | null => {
       for (const directory of directories) {
         const found = existingCandidate(join(directory, name), label, expected, exclusions);
         if (found) return found;
       }
-      fail(`${label} was not found as a canonical PATH candidate`);
+      return null;
     };
-    const codexExecutable = find('codex.exe', evidence.codexSha256, 'Codex CLI 0.166.0 executable');
+    let codexExecutable = find('codex.exe', evidence.codexSha256, 'Codex CLI 0.166.0 executable');
+    if (!codexExecutable) {
+      const home = input.home ?? env.USERPROFILE ?? homedir();
+      ordinary(home, 'user home');
+      const standalone = join(home, '.codex', 'packages', 'standalone', 'releases', '0.166.0-x86_64-pc-windows-msvc', 'bin', 'codex.exe');
+      codexExecutable = existingCandidate(standalone, 'Codex CLI 0.166.0 standalone executable', evidence.codexSha256, exclusions);
+    }
+    if (!codexExecutable) fail('Codex CLI 0.166.0 executable was not found as a reviewed candidate');
     const reviewerExecutable = find('claude.exe', evidence.reviewerSha256, 'Claude executable');
+    if (!reviewerExecutable) fail('Claude executable was not found as a canonical PATH candidate');
     let gitExecutable: string | undefined;
     for (const directory of directories) {
       const candidate = join(directory, 'git.exe');
