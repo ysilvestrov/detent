@@ -83,18 +83,18 @@ Before-config target.configHash береться з фактично захоп�
 
 Ця вимога стосується нового pending→active publication. Чинний read-only `activate(expected, root)` для вже active current checkout із валідною local receipt лишається ідемпотентним за тією самою revision: новий proof чи receipt не публікується.
 
-- [ ] Red-тести typed before/after callbacks: exact local kind/root/transactionId/configHash приймаються; Boolean, native kind, інший root/id/hash — відмова. До config publication лишаються точні before bytes; після невдалої postwrite перевірки intent лишається pending, активна receipt не публікується.
-- [ ] Точні recovery fixtures: resumed-before зі старим config, already-written-uncheckpointed із after bytes і completed intent. У кожному target.configHash відповідає captured current image; callback зі stale original beforeHash після вже виконаного publication відхиляється, без нового перезапису.
-- [ ] Red-тест нового current pending→active publication без kind або з невідомим kind відхиляється. Нова local receipt має verificationKind local-file. parseProtectedRecord відхиляє active local scope/receipt без цього виду; native/strong readiness при цьому не заявляється. Окремий existing-active тест підтверджує read-only activate без нового proof/revision.
-- [ ] Red-тест legacy receipt без поля: parse зберігає канонічний object shape і попередній checkoutReceiptHash; legacy intent.previousReceiptHash та archive links лишаються валідними. Наявний невідомий kind відхиляється. Orphan/retired receipt без kind придатна лише для ownership/cleanup за попередніми guards.
-- [ ] Зберегти тести captured whole-plan image, race/ancestor identity, process-stop/reopen, cutoff/другого cancellation та old-node/archive pin. Оновлювати callback fixtures на явний local результат тільки для current policy; legacy negative tests зберегти.
-- [ ] Запустити targeted project-record/project-writer/checkout-journal tests, підтвердити red; реалізувати мінімальну зміну типів/codec/guard, потім green та `npm run gate`.
-- [ ] Окремий commit `feat: retain local verification provenance through checkout activation`; незалежне spec/quality review.
+- [x] Red-тести typed before/after callbacks: exact local kind/root/transactionId/configHash приймаються; Boolean, native kind, інший root/id/hash — відмова. До config publication лишаються точні before bytes; після невдалої postwrite перевірки intent лишається pending, активна receipt не публікується.
+- [x] Точні recovery fixtures: resumed-before зі старим config, already-written-uncheckpointed із after bytes і completed intent. У кожному target.configHash відповідає captured current image; callback зі stale original beforeHash після вже виконаного publication відхиляється, без нового перезапису.
+- [x] Red-тест нового current pending→active publication без kind або з невідомим kind відхиляється. Нова local receipt має verificationKind local-file. parseProtectedRecord відхиляє active local scope/receipt без цього виду; native/strong readiness при цьому не заявляється. Окремий existing-active тест підтверджує read-only activate без нового proof/revision.
+- [x] Red-тест legacy receipt без поля: parse зберігає канонічний object shape і попередній checkoutReceiptHash; legacy intent.previousReceiptHash та archive links лишаються валідними. Наявний невідомий kind відхиляється. Orphan/retired receipt без kind придатна лише для ownership/cleanup за попередніми guards.
+- [x] Зберегти тести captured whole-plan image, race/ancestor identity, process-stop/reopen, cutoff/другого cancellation та old-node/archive pin. Оновлювати callback fixtures на явний local результат тільки для current policy; legacy negative tests зберегти.
+- [x] Запустити targeted project-record/project-writer/checkout-journal tests, підтвердити red; реалізувати мінімальну зміну типів/codec/guard, потім green та `npm run gate`.
+- [x] Окремий commit `feat: retain local verification provenance through checkout activation`; незалежне spec/quality review.
 
 ## Завершення етапу й наступний harness
 
-- [ ] Наскрізне рев’ю трьох завдань як одного механізму, без повторного рев’ю незмінених foundation етапів. Перевірити, що нова policy не відкриває grant сама по собі, жоден local source не підвищує native statuses, legacy cleanup можливий без legacy authorization, а legacy journal не пише до відмови.
-- [ ] Зафіксувати відхилення/рішення й виконати потрібні fix checks. Після green рев’ю написати harness-план на фактичних API.
+- [x] Наскрізне рев’ю трьох завдань як одного механізму `d81aa15..5475b5c`. PASS без зауважень. Перевірено відокремлення локальних і native доказів, legacy cleanup та відмову старого журналу до записів.
+- [x] Після рев’ю підготовлено [план інтеграції інсталятора](../2026-12/2026-12-01-local-config-installer.md) на фактичних API. Окремий fix wave не знадобився.
 - [ ] Harness охопить installer proposal/один terminal consent/публікацію й journal delivery, fresh local postwrite proof, doctor/versioned JSON, scoped revoke, доставку чотирьох skills і packed acceptance з регресіями Claude/Antigravity. Конкретні interfaces до завершення цього core не вигадувати.
 - [ ] Частковий PR не відкривати. Після всього harness: rebase origin/main, повний gate+smoke, фінальне cross-family PR review через погоджену встановлену Claude CLI/Anthropic без стороннього fallback; PR відкривається, merge виконує власник.
 
