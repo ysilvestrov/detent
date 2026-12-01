@@ -15,6 +15,7 @@ import { TIMEOUT_MS } from './review/cli-runner.js';
 import { parseInstallArgs, type InstallHost } from './install/args.js';
 import { locateLocalProjectState } from './install/local-project-state.js';
 import { findInstalledDeliveryRoot } from './commands/local-state.js';
+import { checkWindowsDoctorStaticSupport } from './install/windows-local-readiness.js';
 
 const USAGE = `Usage: npx -y @ysilvestrov/detent <command>
 
@@ -49,8 +50,9 @@ const LOCAL_STATE_DEPS = {
   doctor: (state: Extract<ReturnType<typeof locateLocalProjectState>, { status: 'found' }>, selectedHosts: readonly InstallHost[]) =>
     doctorLocalPermissions({ dataRoot: state.dataRoot, binding: state.binding, root: state.root, selectedHosts,
       checkDelivery: async (root: string) => inspectInstalledDelivery(root, homedir()),
-      checkStaticSupport: async (_input: DoctorStaticSupportInput) => ({ supported: false,
-        reason: 'static support verification is unavailable in this CLI route; compatibility is unknown' }),
+      checkStaticSupport: async (input: DoctorStaticSupportInput) => checkWindowsDoctorStaticSupport({ ...input,
+        checkoutRoots: [...new Set([state.root, ...state.record.worktrees.map(worktree => worktree.root)])],
+      }, selectedHosts),
     }),
   revoke: (state: Extract<ReturnType<typeof locateLocalProjectState>, { status: 'found' }>) =>
     revokeLocalPermissions({ dataRoot: state.dataRoot, binding: state.binding }),
