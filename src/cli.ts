@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { crossReview, USAGE as CROSS_REVIEW_USAGE } from './commands/cross-review.js';
-import { install, USAGE as INSTALL_USAGE } from './commands/install.js';
+import { install, USAGE as INSTALL_USAGE, type InstallConsentPresentation } from './commands/install.js';
 import { mcp, USAGE as MCP_USAGE } from './commands/mcp.js';
 import { prReview, USAGE as PR_REVIEW_USAGE } from './commands/pr-review.js';
 import { TIMEOUT_MS } from './review/cli-runner.js';
@@ -56,6 +56,22 @@ async function chooseInstallHosts(): Promise<readonly InstallHost[] | null> {
   }
 }
 
+async function chooseInstallConsent(request: InstallConsentPresentation): Promise<boolean> {
+  process.stdout.write(`\nExact local permission proposal sha256: ${request.sha256}\n`);
+  for (const detail of request.details) process.stdout.write(`${detail}\n`);
+  process.stdout.write('This grants only the displayed local-config-v1 checkout scope. Native profile and live client readiness remain unverified.\n');
+  const terminal = createInterface({ input: process.stdin, output: process.stdout, terminal: true });
+  try {
+    const answer = await new Promise<string>(resolve => {
+      terminal.once('close', () => resolve(''));
+      terminal.question('Apply this exact proposal? Type yes to continue: ', resolve);
+    });
+    return answer.trim() === 'yes';
+  } finally {
+    terminal.close();
+  }
+}
+
 function main(argv: readonly string[]): number | Promise<number> {
   const [command, ...rest] = argv;
   if (rest.length === 1 && rest[0] === '--help') {
@@ -88,6 +104,7 @@ function main(argv: readonly string[]): number | Promise<number> {
       env: process.env,
       home: homedir(),
       ...(process.stdin.isTTY && process.stdout.isTTY ? { chooseHosts: chooseInstallHosts } : {}),
+      ...(process.stdin.isTTY && process.stdout.isTTY ? { chooseConsent: chooseInstallConsent } : {}),
       out: (line) => process.stdout.write(`${line}\n`),
       err: (line) => process.stderr.write(`${line}\n`),
     });
