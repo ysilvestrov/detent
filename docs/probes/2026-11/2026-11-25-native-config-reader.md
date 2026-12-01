@@ -1,5 +1,7 @@
 # Ізольована перевірка native config reader
 
+Цей протокол фіксує історичну перевірку парсера. Чинна політика `local-config-v1` використовує локальний доказ під час встановлення. Передумова native-читача, описана в історичному висновку нижче, замінена [поправкою від 30 листопада](../../specs/2026-11/2026-11-30-local-config-setup-amendment.md).
+
 Дата: 2026-11-25. Windows, Codex CLI 0.166.0. Результат — точний TOML планувальника прийнято й повернуто як effective configuration в ізольованому fixture.
 
 Створено один власний порожній Git checkout та нові HOME, USERPROFILE і CODEX_HOME. Єдиний user config довіряв цьому checkout. У project `.codex/config.toml` записано результат `planCodexConfig` без редагування. Executable, entrypoint і registration вказували на три відсутні власні шляхи; вони лишилися відсутніми. Поле `approve` було неопераційним тестовим значенням без справжнього сервера чи активної registration.
