@@ -1,6 +1,6 @@
 import type { ProtectedCapability } from '../mcp/registration.js';
 import { sha256, type RuntimeSnapshot } from '../runtime/contract.js';
-import { checkoutWasRevoked, scopeHashFor, type ProjectBinding, type ProtectedRecord, type Scope } from '../runtime/project-record.js';
+import { checkoutWasRevoked, CURRENT_SETUP_POLICY, scopeHashFor, type ProjectBinding, type ProtectedRecord, type Scope } from '../runtime/project-record.js';
 import { projectRegistrationPath, withProjectWriter } from '../runtime/project-writer.js';
 import { verifyProtectedGeneration, withProtectedPackageLock, type ProtectedGenerationPlan } from '../runtime/store.js';
 import { join } from 'node:path';
@@ -18,6 +18,7 @@ import {
   type PermissionProposalOptions,
 } from './permission-proposal.js';
 import type { ServerPin } from './codex-config.js';
+import { rebuildPendingCheckoutEdits, type CheckoutReplayObservation } from './checkout-replay.js';
 
 export type LocalPermissionTransactionInput = {
   dataRoot: string;
@@ -68,6 +69,33 @@ export type LocalPermissionTransactionResult =
   | { status: 'needs-action'; kind: 'pending-resumption' | 'active-reuse'; reason: string; proposalHash: string; package: LocalPermissionPackage; record: ProtectedRecord }
   | { status: 'pending'; reason: string; configMayHaveChanged: boolean; proposalHash: string; package: LocalPermissionPackage; record: ProtectedRecord }
   | { status: 'active'; proposalHash: string; package: LocalPermissionPackage; record: ProtectedRecord };
+
+export type LocalPermissionRecoveryInput = Readonly<{
+  dataRoot: string;
+  /** Caller-planned checkout proposal used only as a seed for locked replanning. */
+  proposal: PermissionProposalInput;
+  /** Exact initial byte observations corresponding to proposal.observed. */
+  observed: readonly CheckoutReplayObservation[];
+}>;
+export type LocalPermissionRecoveryContext = Readonly<{
+  record: ProtectedRecord;
+  proposalHash: string;
+  published: Readonly<{ generation: string; directory: string }>;
+}>;
+export type LocalPermissionRecoveryRecheck =
+  | { status: 'fresh'; proposal: PermissionProposalInput; observed: readonly CheckoutReplayObservation[] }
+  | { status: 'stale'; reason: string };
+export type LocalPermissionRecoveryResult =
+  | { status: 'busy'; lock: 'project'; proposalHash: string }
+  | { status: 'needs-action'; reason: string; proposalHash: string; package: LocalPermissionPackage; record: ProtectedRecord | null }
+  | { status: 'pending'; reason: string; configMayHaveChanged: boolean; proposalHash: string; package: LocalPermissionPackage; record: ProtectedRecord }
+  | { status: 'active'; proposalHash: string; package: LocalPermissionPackage; record: ProtectedRecord };
+
+export interface LocalPermissionRecoveryDeps {
+  /** Re-collects exact bytes, fresh planned edits and all proposal observations under the project lock. */
+  rebuildUnderProjectLock(context: LocalPermissionRecoveryContext): Promise<LocalPermissionRecoveryRecheck>;
+  verifyLocal(request: LocalPermissionVerificationRequest): Promise<LocalCheckoutVerification>;
+}
 
 const consent = { source: 'interactive-user', operatorAssumption: ':workspace' } as const;
 
@@ -146,6 +174,12 @@ function copySnapshot(value: RuntimeSnapshot): RuntimeSnapshot {
 
 function reason(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function recordBindingMatches(record: ProtectedRecord, binding: ProjectBinding): boolean {
+  return record.mainRoot === binding.mainRoot && record.gitCommonDir === binding.gitCommonDir
+    && record.gitExecutable === binding.gitExecutable && record.gitCommonIdentity.dev === binding.gitCommonIdentity.dev
+    && record.gitCommonIdentity.ino === binding.gitCommonIdentity.ino;
 }
 
 function freshPinMismatch(proposal: PermissionProposalInput, generationDirectory: string, dataRoot: string): boolean {
@@ -362,4 +396,194 @@ export async function runLocalPermissionTransaction(input: LocalPermissionTransa
     return { status: 'busy', lock: 'project', proposalHash: captured.sha256, package: published };
   }
   return projectLock.value;
+}
+
+/** Resumes the exact current intent without creating consent or publishing a generation. */
+export async function recoverPendingLocalPermissionTransaction(input: LocalPermissionRecoveryInput,
+  deps: LocalPermissionRecoveryDeps): Promise<LocalPermissionRecoveryResult> {
+  const proposal = copyProposalInput(input.proposal);
+  const captured = buildPermissionProposal(proposal);
+  const generation = proposal.generationPlan.generation;
+  const packageInfo: LocalPermissionPackage = { generation, reused: true };
+  const needsAction = (reason: string, record: ProtectedRecord | null): LocalPermissionRecoveryResult =>
+    ({ status: 'needs-action', reason, proposalHash: captured.sha256, package: packageInfo, record });
+  let latestRecord: ProtectedRecord | null = null;
+
+  if (proposal.generationPlan.kind !== 'reuse' || proposal.generationPlan.previousGeneration !== generation
+    || proposal.scope.setupPolicy !== CURRENT_SETUP_POLICY) {
+    return needsAction('pending checkout recovery requires its exact current-policy runtime generation', null);
+  }
+  const baselineObservedPaths = new Map(proposal.observed.map(item => [item.path, item.sha256]));
+  if (baselineObservedPaths.size !== proposal.observed.length) return needsAction('seed proposal has duplicate observations', null);
+  const seedBytes = new Map(input.observed.map(item => [item.path, item.bytes]));
+  if (seedBytes.size !== input.observed.length || seedBytes.size !== baselineObservedPaths.size
+    || input.observed.some(item => !baselineObservedPaths.has(item.path)
+      || baselineObservedPaths.get(item.path) !== (item.bytes === null ? null : sha256(item.bytes)))) {
+    return needsAction('seed byte observations do not match the proposal dependencies', null);
+  }
+  const stablePlan = (fresh: PermissionProposalInput): boolean => JSON.stringify([
+    fresh.binding, fresh.root, fresh.capability, fresh.scope, fresh.generationPlan, fresh.pin,
+    fresh.ownedBlockHashes, fresh.options,
+  ]) === JSON.stringify([
+    proposal.binding, proposal.root, proposal.capability, proposal.scope, proposal.generationPlan, proposal.pin,
+    proposal.ownedBlockHashes, proposal.options,
+  ]);
+  const observationsForSteps = (intent: NonNullable<ProtectedRecord['checkoutIntent']>,
+    observed: readonly CheckoutReplayObservation[]): CheckoutReplayObservation[] => intent.steps.map(step => {
+      const current = observed.find(item => item.path === step.path);
+      if (current === undefined) throw new Error(`fresh observations omit a pending checkout path: ${step.path}`);
+      return current;
+    });
+
+  try {
+    const locked = await withProjectWriter(input.dataRoot, proposal.binding, async writer => {
+      writer.assertCurrent(proposal.expectedRevision);
+      const record = writer.read();
+      latestRecord = record;
+      if (record === null) return needsAction('pending checkout registration is missing', null);
+      const intent = record.checkoutIntent;
+      if (!intent || intent.root !== proposal.root) return needsAction('no matching pending checkout intent exists', record);
+      if (!record.enabled || !recordBindingMatches(record, proposal.binding) || record.cleanupPending.includes(proposal.root)) {
+        return needsAction('pending checkout binding or protected state is no longer eligible', record);
+      }
+      const archive = record.checkoutCleanup.find(item => item.root === proposal.root);
+      const freshDirectApproval = intent.approval?.source === 'interactive-user'
+        && intent.startedRevision > (record.revokedAt ?? 0);
+      if (archive && (archive.pin.version !== intent.pin.version || archive.pin.digest !== intent.pin.digest
+        || archive.pin.generation !== intent.pin.generation || archive.pin.nodeExecutable !== intent.pin.nodeExecutable
+        || archive.ownedBlockHash !== intent.ownedBlockHashes.codexConfig || !freshDirectApproval)) {
+        return needsAction('archived checkout recovery requires its exact pin, ownership and fresh direct approval', record);
+      }
+      if (checkoutWasRevoked(record, proposal.root) && !freshDirectApproval) {
+        return needsAction('pending checkout cannot reuse consent from a revoked checkout', record);
+      }
+      if (proposal.expectedRevision !== record.revision
+        || intent.scopeHash !== scopeHashFor(proposal.binding, proposal.capability, proposal.scope)) {
+        return needsAction('pending checkout revision or current scope differs from its intent', record);
+      }
+      if (intent.pin.version !== proposal.capability.version || intent.pin.digest !== proposal.capability.digest
+        || intent.pin.generation !== generation || intent.pin.nodeExecutable !== proposal.pin.node
+        || proposal.pin.node !== proposal.scope.nodeExecutable) {
+        return needsAction('pending checkout runtime pin differs from the current proposal', record);
+      }
+      const scoped = record.scopes.find(item => item.version === proposal.capability.version
+        && item.digest === proposal.capability.digest && item.scopeHash === intent.scopeHash);
+      if (!scoped || scoped.setupPolicy !== CURRENT_SETUP_POLICY || scoped.setupPolicy !== proposal.scope.setupPolicy
+        || scoped.nodeExecutable !== proposal.scope.nodeExecutable) {
+        return needsAction('pending checkout has no matching current-policy scope', record);
+      }
+      const tree = record.worktrees.find(item => item.root === proposal.root && item.state === 'pending'
+        && item.version === proposal.capability.version && item.digest === proposal.capability.digest);
+      if (!tree) return needsAction('pending checkout is outside the current protected inventory', record);
+      if (JSON.stringify(proposal.ownedBlockHashes) !== JSON.stringify(intent.ownedBlockHashes)) {
+        return needsAction('fresh checkout ownership plan differs from the saved intent', record);
+      }
+
+      let generationDirectory: string;
+      try { generationDirectory = verifyProtectedGeneration(input.dataRoot, proposal.capability, generation); }
+      catch (error) { return needsAction(`pending checkout generation is not verified: ${reason(error)}`, record); }
+      if (freshPinMismatch(proposal, generationDirectory, input.dataRoot)) {
+        return needsAction('pending checkout paths do not match its verified generation', record);
+      }
+
+      const verifyFreshPlan = (fresh: PermissionProposalInput, freshObserved: readonly CheckoutReplayObservation[],
+        current: ProtectedRecord, stage: 'initial' | 'before-config' | 'after-config'): CheckoutEdit[] => {
+        const currentIntent = current.checkoutIntent;
+        if (!currentIntent || currentIntent.id !== intent.id || currentIntent.root !== proposal.root) {
+          throw new Error('pending checkout intent changed during recovery');
+        }
+        if (fresh.expectedRevision !== current.revision || !stablePlan(fresh)) {
+          throw new Error('fresh pending checkout plan differs from its locked scope or revision');
+        }
+        const freshProposal = buildPermissionProposal(fresh);
+        const freshByPath = new Map(freshObserved.map(item => [item.path, item]));
+        if (freshByPath.size !== freshObserved.length || freshByPath.size !== fresh.observed.length
+          || freshObserved.some(item => fresh.observed.find(entry => entry.path === item.path)?.sha256
+            !== (item.bytes === null ? null : sha256(item.bytes)))
+          || fresh.observed.some(item => !freshByPath.has(item.path))
+          || fresh.observed.length !== baselineObservedPaths.size
+          || fresh.observed.some(item => !baselineObservedPaths.has(item.path))) {
+          throw new Error('fresh pending checkout observations do not match its exact dependency list');
+        }
+        if (stage === 'initial' && !matchesPermissionProposal(captured.bytes, captured.sha256, freshProposal)) {
+          throw new Error('fresh pending checkout proposal differs from its captured seed');
+        }
+        const stepByPath = new Map(currentIntent.steps.map(step => [step.path, step]));
+        for (const observation of fresh.observed) {
+          const step = stepByPath.get(observation.path);
+          const actual = freshByPath.get(observation.path)!.bytes;
+          const actualHash = actual === null ? null : sha256(actual);
+          const baselineHash = baselineObservedPaths.get(observation.path)!;
+          let expected: string | null = baselineHash;
+          if (step) {
+            if (stage === 'after-config' || (stage === 'before-config' && step.path !== '.codex/config.toml')) {
+              expected = step.afterHash;
+            } else if (stage === 'before-config' && actualHash === step.afterHash) {
+              expected = step.afterHash;
+            }
+          }
+          if (actualHash !== expected) throw new Error(`pending checkout dependency drifted during recovery: ${observation.path}`);
+        }
+        const replay = rebuildPendingCheckoutEdits({ intent: currentIntent,
+          observed: observationsForSteps(currentIntent, freshObserved), planned: fresh.edits });
+        if (!replay.ok) throw new Error(replay.reason);
+        return replay.edits;
+      };
+
+      const initial = await deps.rebuildUnderProjectLock(Object.freeze({ record: structuredClone(record),
+        proposalHash: captured.sha256, published: Object.freeze({ generation, directory: generationDirectory }) }));
+      if (initial.status === 'stale') return needsAction(initial.reason, record);
+      const initialPlan = copyProposalInput(initial.proposal);
+      const initialObserved = initial.observed.map(item => ({ path: item.path, bytes: item.bytes === null ? null : Buffer.from(item.bytes) }));
+      const replay = verifyFreshPlan(initialPlan, initialObserved, record, 'initial');
+
+      const recheckAfterVerification = async (stage: 'before-config' | 'after-config'): Promise<void> => {
+        const current = writer.read();
+        if (current === null) throw new Error('pending checkout registration disappeared');
+        latestRecord = current;
+        const rebuilt = await deps.rebuildUnderProjectLock(Object.freeze({ record: structuredClone(current),
+          proposalHash: captured.sha256, published: Object.freeze({ generation, directory: generationDirectory }) }));
+        if (rebuilt.status === 'stale') throw new Error(rebuilt.reason);
+        const currentPlan = copyProposalInput(rebuilt.proposal);
+        const currentObserved = rebuilt.observed.map(item => ({ path: item.path, bytes: item.bytes === null ? null : Buffer.from(item.bytes) }));
+        verifyFreshPlan(currentPlan, currentObserved, current, stage);
+      };
+
+      const configStep = intent.steps.at(-1)!;
+      const initialConfig = initialObserved.find(item => item.path === configStep.path);
+      let configMayHaveChanged = initialConfig?.bytes !== null && initialConfig !== undefined
+        && sha256(initialConfig.bytes) === configStep.afterHash;
+      try {
+        const applied = await applyCheckoutJournal(writer, record.revision, proposal.root, replay, async target => {
+          const verified = await deps.verifyLocal(verificationRequest(target, proposal, generationDirectory, captured.sha256));
+          await recheckAfterVerification('before-config');
+          if (target.phase === 'after-config'
+            || (verified.kind === 'local-file' && verified.root === target.root
+              && verified.transactionId === target.transactionId && verified.configHash === target.configHash)) {
+            configMayHaveChanged = true;
+          }
+          return verified;
+        });
+        configMayHaveChanged = true;
+        const active = await verifyAndActivateCheckoutJournal(writer, applied.revision, proposal.root, replay,
+          async target => {
+            const verified = await deps.verifyLocal(verificationRequest(target, proposal, generationDirectory, captured.sha256));
+            await recheckAfterVerification('after-config');
+            return verified;
+          });
+        return { status: 'active', proposalHash: captured.sha256, package: packageInfo, record: active } as const;
+      } catch (error) {
+        const pending = writer.read();
+        if (pending === null) return needsAction(reason(error), latestRecord);
+        latestRecord = pending;
+        return { status: 'pending', reason: reason(error), configMayHaveChanged,
+          proposalHash: captured.sha256, package: packageInfo, record: pending } as const;
+      }
+    });
+
+    if (locked.status === 'busy') return { status: 'busy', lock: 'project', proposalHash: captured.sha256 };
+    return locked.value;
+  } catch (error) {
+    return needsAction(reason(error), latestRecord);
+  }
 }
