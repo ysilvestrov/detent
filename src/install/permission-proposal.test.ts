@@ -5,7 +5,7 @@ import { sha256 } from '../runtime/contract.js';
 import type { ProjectBinding, Scope } from '../runtime/project-record.js';
 import type { ProtectedGenerationPlan } from '../runtime/store.js';
 import type { CheckoutEdit } from './checkout-journal.js';
-import { buildPermissionProposal, matchesPermissionProposal, type PermissionProposalInput } from './permission-proposal.js';
+import { buildPermissionProposal, matchesPermissionProposal, permissionProposalGenerationHint, type PermissionProposalInput } from './permission-proposal.js';
 
 const h = (letter: string): string => letter.repeat(64);
 const paths = process.platform === 'win32' ? {
@@ -104,5 +104,30 @@ describe('permission proposal', () => {
     expect(() => buildPermissionProposal({ ...input, observed: [...input.observed, input.observed[0]!] })).toThrow(/duplicate observed path/i);
     expect(() => buildPermissionProposal({ ...input, observed: [input.observed[0]!, { path: '.CODEX/config.toml', sha256: null }] })).toThrow(/observed checkout path|edit baseline/i);
     expect(() => buildPermissionProposal({ ...input, expectedRevision: 0 })).toThrow(/revision/i);
+  });
+
+  test('extracts only a valid schema-v1 generation after authenticating the exact bytes', () => {
+    const saved = Buffer.from(JSON.stringify({
+      schemaVersion: 1,
+      packagePin: { generationPlan: { generation: generationPlan.generation } },
+      options: { targets: ['anything'] },
+      path: 'untrusted/path',
+    }));
+    expect(permissionProposalGenerationHint(saved, sha256(saved))).toBe(generationPlan.generation);
+    expect(permissionProposalGenerationHint(saved, h('f'))).toBeNull();
+    expect(permissionProposalGenerationHint(Buffer.concat([saved, Buffer.from(' ')]), sha256(saved))).toBeNull();
+  });
+
+  test('returns no generation hint for malformed, oversized, or non-v1 documents', () => {
+    const cases = [
+      Buffer.from('{'),
+      Buffer.from([0xff, 0xfe]),
+      Buffer.alloc(1024 * 1024 + 1),
+      Buffer.from(JSON.stringify({ schemaVersion: 2, packagePin: { generationPlan: { generation: generationPlan.generation } } })),
+      Buffer.from(JSON.stringify({ schemaVersion: 1, packagePin: { generationPlan: { generation: 'not-a-uuid' } } })),
+      Buffer.from(JSON.stringify({ schemaVersion: 1, packagePin: { generationPlan: { generation: '12345678-1234-5123-8123-123456789abc' } } })),
+      Buffer.from(JSON.stringify({ schemaVersion: 1, packagePin: { generationPlan: null } })),
+    ];
+    for (const saved of cases) expect(permissionProposalGenerationHint(saved, sha256(saved))).toBeNull();
   });
 });
