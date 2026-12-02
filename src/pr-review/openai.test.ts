@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { callStructured, NonRetryableError, type CallInfo } from './openai.js';
+import { callStructured, describeCompletion, NonRetryableError, type CallInfo } from './openai.js';
 
 const SCHEMA = { type: 'object', properties: {}, additionalProperties: false };
 
@@ -18,7 +18,38 @@ const ok = (content: string) =>
     json: async () => ({ choices: [{ message: { content } }] }),
   }) as unknown as Response;
 
+describe('describeCompletion', () => {
+  const spent = { completion_tokens: 8000, completion_tokens_details: { reasoning_tokens: 8000 } };
+  it.each([
+    ['a spent limit', { finishReason: 'length', usage: spent, refusal: null }, '(finish_reason: length; output 8000 tokens, 8000 of them reasoning; limit 8000)'],
+    ['no usage', { finishReason: 'stop', usage: undefined, refusal: undefined }, '(finish_reason: stop; tokens not reported; limit 8000)'],
+    ['no reasoning count', { finishReason: 'stop', usage: { completion_tokens: 7, completion_tokens_details: null }, refusal: '' }, '(finish_reason: stop; output 7 tokens; limit 8000)'],
+    ['a refusal, never quoted', { finishReason: 'stop', usage: null, refusal: 'SECRET WORDS' }, '(finish_reason: stop; tokens not reported; limit 8000; refused)'],
+    ['a hostile finish_reason', { finishReason: '@all <b>x', usage: null, refusal: null }, '(finish_reason: unknown; tokens not reported; limit 8000)'],
+    ['a finish_reason past 32 characters', { finishReason: 'a'.repeat(33), usage: null, refusal: null }, '(finish_reason: unknown; tokens not reported; limit 8000)'],
+    ['a finish_reason that is not a string', { finishReason: 5, usage: null, refusal: null }, '(finish_reason: unknown; tokens not reported; limit 8000)'],
+  ])('describes %s', (_name, p, text) => {
+    expect(describeCompletion({ ...p, limit: 8000 })).toBe(text);
+  });
+});
+
 describe('callStructured', () => {
+  it('names the cause and the tokens of an empty completion', async () => {
+    const fetchFn = (async () =>
+      ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          choices: [{ finish_reason: 'length', message: { content: '' } }],
+          usage: { prompt_tokens: 36117, completion_tokens: 8000, completion_tokens_details: { reasoning_tokens: 8000 } },
+        }),
+      }) as unknown as Response) as unknown as typeof fetch;
+    const err = await callStructured(deps(fetchFn), [{ role: 'user', content: 'hi' }], { name: 'review', schema: SCHEMA }).catch((e: unknown) => e);
+    expect((err as Error).message).toBe(
+      'OpenAI returned an empty completion (finish_reason: length; output 8000 tokens, 8000 of them reasoning; limit 8000)',
+    );
+  });
+
   it('sends max_completion_tokens and never max_tokens or temperature', async () => {
     let body: Record<string, unknown> = {};
     const fetchFn = (async (_url: string, init: RequestInit) => {
