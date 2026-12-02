@@ -309,7 +309,7 @@ The other rows are from 2026-11-05: [`docs/eval/2026-11/report.en.md`](docs/eval
   its four PRs. It passes the admission rule, which asks for at least 3 and no false one.
 - **No OpenRouter row.** No pair went through both recall PRs and the corpus. `mimo-v2.6-pro` and
   `kimi-k3.1-pro` found 3, 4, 4 on #418 at the find stage alone, but only with a higher output limit
-  or low reasoning, and `detent.json` has neither setting.
+  (32000, now the default) or low reasoning, which `detent.json` cannot set.
 - **The default prompts.** A run with them scored 4, 3, 4 on #418 and 16 findings with no false one
   on the corpus. They differ from that project's prompts only by its name, some scope wording and
   `{{reviewContext}}`, so this says little about them on your project.
@@ -358,6 +358,7 @@ scope.
 | `provider` | by the key that is set | `openai`, `anthropic` or `openrouter`. |
 | `findModel` | by provider | The model that finds. |
 | `verifyModel` | by provider | The model that verifies. |
+| `findMaxTokens` | `32000` | The output limit of the finding call; the model's reasoning counts towards it. If a review fails with `finish_reason: length`, raise it; if the model refuses the limit (HTTP 400), lower it. Older versions of detent refuse this key. |
 | `openrouterOnly` | none | OpenRouter only: `{"find": ["…"], "verify": ["…"]}`, the executors each stage may run on, with no fallback. With another provider it is exit 2. |
 
 **Settings count only from the base branch.** The config and the prompts are read from
@@ -404,7 +405,8 @@ PR's data through `gh` and the files through `git show`, so a past head works to
 CI, it reads the config and the prompts from the working tree, so that settings can be measured
 before they are merged, and it honours `AI_REVIEW_MODEL`, `AI_REVIEW_VERIFY_MODEL` and `--provider`.
 Without a key it exits 2. `AI_REVIEW_CACHE=on` sends the request with cache writes left on, to measure
-them.
+them. `AI_REVIEW_FIND_MAX_TOKENS` overrides `findMaxTokens`; records made before 0.5.2 ran at 8000, so
+set it to 8000 to compare with them.
 
 ### Importing the code
 

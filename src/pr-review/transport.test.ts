@@ -44,13 +44,13 @@ describe('makeModelFetch', () => {
   it('posts the body and the headers, and returns the answer', async () => {
     const got: unknown[] = [];
     const { url, seen } = await serve((req, res) => {
-      got.push(req.method, req.headers.authorization, req.headers['content-length']);
+      got.push(req.method, req.headers.authorization, req.headers['content-length'], req.headers['user-agent'], req.headers.accept);
       res.end('{"a":1}');
     });
     const res = await post(url, '{"ї":1}');
     expect([res.status, await res.json()]).toEqual([200, { a: 1 }]);
     expect(seen).toEqual(['{"ї":1}']);
-    expect(got).toEqual(['POST', 'Bearer k', '8']);
+    expect(got).toEqual(['POST', 'Bearer k', '8', 'detent', 'application/json']);
   });
 
   it('joins a multibyte character cut between two chunks', async () => {
@@ -85,6 +85,16 @@ describe('makeModelFetch', () => {
     await expect(post('ftp://127.0.0.1/x')).rejects.toThrow('Protocol "ftp:" not supported');
   });
 
+  it('rejects an unasked-for protocol switch at once', async () => {
+    const { url } = await serve((req) => req.socket.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\n'));
+    await expect(post(url)).rejects.toThrow('the connection closed without a response');
+  });
+
+  it('rejects a status a Response cannot hold', async () => {
+    const { url } = await serve((_req, res) => res.writeHead(999).end());
+    await expect(post(url)).rejects.toBeInstanceOf(RangeError);
+  });
+
   it('ends a silent request at the deadline', async () => {
     const { url } = await serve(() => {});
     await expect(post(url, '{}', 60)).rejects.toBeInstanceOf(DeadlineError);
@@ -94,7 +104,7 @@ describe('makeModelFetch', () => {
 describe('callStructured over the transport', () => {
   it('asks once when the deadline passes before the headers', async () => {
     const { url, seen } = await serve(() => {});
-    const err = await call(url, 60).catch((e: unknown) => e);
+    const err = await call(url, 300).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(NonRetryableError);
     expect((err as Error).message).toBe('OpenAI did not answer within 15 min');
     expect(seen.length).toBe(1);
@@ -109,6 +119,16 @@ describe('callStructured over the transport', () => {
     expect(err).toBeInstanceOf(NonRetryableError);
     expect((err as Error).message).toBe('OpenAI did not answer within 15 min');
     expect(seen.length).toBe(1);
+  });
+
+  it('records a 200 that passes the deadline inside its body once, and does not retry it, when a hook is set', async () => {
+    const { url, seen } = await serve((_req, res) => {
+      res.writeHead(200);
+      res.write('{');
+    });
+    const infos: CallInfo[] = [];
+    await expect(call(url, 300, { onResponse: (i) => infos.push(i) })).rejects.toThrow('OpenAI returned a response body that could not be read');
+    expect([seen.length, infos.length]).toEqual([1, 1]);
   });
 
   it('retries a connection cut before the headers, three requests in all', async () => {

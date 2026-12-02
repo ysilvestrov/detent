@@ -151,17 +151,20 @@ describe('childEnv', () => {
       GIT_CONFIG_PARAMETERS: "'http.proxyauthmethod=basic'",
       OPENROUTER_API_KEY: KEY,
       AI_REVIEW_MODEL: 'm-find',
+      AI_REVIEW_FIND_MAX_TOKENS: '8000',
       AI_REVIEW_OPENROUTER_ONLY: 'alibaba',
       AI_REVIEW_RECORD_META: '{"batch":3,"label":"a","draw":1}',
     });
   });
 
-  it('hands the second try its settings, and no such variable to any other run', () => {
+  it('hands the second try its settings, and any other find the limit of the records', () => {
     const env = (over) => childEnv(run(over), keys, base);
     expect(env({ findMaxTokens: 32000, findReasoning: null })).toMatchObject({ AI_REVIEW_FIND_MAX_TOKENS: '32000' });
     expect(env({ findMaxTokens: null, findReasoning: 'low' })).toMatchObject({ AI_REVIEW_FIND_REASONING: 'low' });
     expect(Object.keys(env({ findMaxTokens: 32000, findReasoning: null }))).not.toContain('AI_REVIEW_FIND_REASONING');
-    expect(Object.keys(env())).not.toContain('AI_REVIEW_FIND_MAX_TOKENS');
+    expect(env()).toMatchObject({ AI_REVIEW_FIND_MAX_TOKENS: '8000' });
+    expect(env({ findMaxTokens: null, findReasoning: 'low' })).toMatchObject({ AI_REVIEW_FIND_MAX_TOKENS: '8000' });
+    expect(Object.keys(env({ mode: 'verify' }))).not.toContain('AI_REVIEW_FIND_MAX_TOKENS');
     expect(Object.keys(env())).not.toContain('AI_REVIEW_FIND_REASONING');
   });
 
@@ -191,6 +194,7 @@ describe('childEnv', () => {
       NODE_USE_ENV_PROXY: '1',
       OPENROUTER_API_KEY: KEY,
       AI_REVIEW_MODEL: 'm-find',
+      AI_REVIEW_FIND_MAX_TOKENS: '8000',
       AI_REVIEW_OPENROUTER_ONLY: 'alibaba',
       AI_REVIEW_RECORD_META: '{"batch":3,"label":"a","draw":1}',
     });
@@ -203,6 +207,7 @@ describe('childEnv', () => {
       GH_TOKEN: 'gh-token',
       OPENROUTER_API_KEY: KEY,
       AI_REVIEW_MODEL: 'm-find',
+      AI_REVIEW_FIND_MAX_TOKENS: '8000',
       AI_REVIEW_OPENROUTER_ONLY: 'alibaba',
       AI_REVIEW_RECORD_META: '{"batch":3,"label":"a","draw":1}',
     });
@@ -216,6 +221,7 @@ describe('childEnv', () => {
       GH_TOKEN: 'gh-token',
       OPENROUTER_API_KEY: KEY,
       AI_REVIEW_MODEL: 'm-find',
+      AI_REVIEW_FIND_MAX_TOKENS: '8000',
       AI_REVIEW_VERIFY_MODEL: 'm-verify',
       AI_REVIEW_OPENROUTER_ONLY: 'a,b',
       AI_REVIEW_VERIFY_OPENROUTER_ONLY: 'c',
@@ -393,7 +399,7 @@ describe('runBatch', () => {
     const { spawnRun, calls } = stub([ok()]);
     await runBatch({ ...s.common, runs: [run()], spawnRun });
     expect(Object.keys(calls[0].env).sort()).toEqual([
-      'AI_REVIEW_MODEL', 'AI_REVIEW_OPENROUTER_ONLY', 'AI_REVIEW_RECORD_META', 'GH_TOKEN', 'HOME', 'OPENROUTER_API_KEY', 'PATH',
+      'AI_REVIEW_FIND_MAX_TOKENS', 'AI_REVIEW_MODEL', 'AI_REVIEW_OPENROUTER_ONLY', 'AI_REVIEW_RECORD_META', 'GH_TOKEN', 'HOME', 'OPENROUTER_API_KEY', 'PATH',
     ]);
   });
 

@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { admit, nextAction, runKey, savedFindings, startedFinds } from './batches.mjs';
+import { DEFAULT_FIND_LIMIT, admit, nextAction, runKey, savedFindings, startedFinds } from './batches.mjs';
 import { isScorable, parseRecords, scrubKeys, totalSpend } from './records.mjs';
 
 const KEY_ENV = { openai: 'OPENAI_API_KEY', anthropic: 'ANTHROPIC_API_KEY', openrouter: 'OPENROUTER_API_KEY' };
@@ -58,7 +58,7 @@ export function childEnv(run, keys, base) {
     env.AI_REVIEW_CACHE = 'off';
     env.AI_REVIEW_CACHE_OFF_MODELS = run.cacheOffModels.join(',');
   }
-  if (run.findMaxTokens != null) env.AI_REVIEW_FIND_MAX_TOKENS = String(run.findMaxTokens);
+  if (finds) env.AI_REVIEW_FIND_MAX_TOKENS = String(run.findMaxTokens ?? DEFAULT_FIND_LIMIT);
   if (run.findReasoning != null) env.AI_REVIEW_FIND_REASONING = run.findReasoning;
   env.AI_REVIEW_RECORD_META = JSON.stringify({ batch: run.batch, label: run.label, draw: run.draw });
   return env;

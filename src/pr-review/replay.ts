@@ -9,7 +9,7 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { buildReviewContext } from './context.js';
-import { runFind } from './find.js';
+import { FIND_MAX_COMPLETION_TOKENS, runFind } from './find.js';
 import { applyGate, changedLineRanges } from './gate.js';
 import { NonRetryableError, type OpenAiDeps } from './openai.js';
 import { PROVIDER_IDS, cacheOffByDefault, isProviderId, resolveModels, selectProvider, stageBody, type Provider, type ProviderId } from './providers.js';
@@ -322,7 +322,7 @@ export async function runReplay(args: ReplayArgs, io: ReplayIo): Promise<number>
   const parsedTuning = parseFindTuning(io.env);
   if ('error' in parsedTuning) return usage(parsedTuning.error);
   const findTuning = parsedTuning;
-  const findLimit = findTuning.maxTokens ?? settings.configured.findMaxTokens;
+  const findLimit = findTuning.maxTokens ?? settings.configured.findMaxTokens ?? FIND_MAX_COMPLETION_TOKENS;
   // A setting for a find this run does not make would be silently ignored, and the run would not be what was asked for.
   if (!runsFind && (findTuning.maxTokens !== undefined || findTuning.reasoning !== undefined)) {
     return usage('AI_REVIEW_FIND_MAX_TOKENS and AI_REVIEW_FIND_REASONING need a run that finds');
@@ -409,6 +409,7 @@ export async function runReplay(args: ReplayArgs, io: ReplayIo): Promise<number>
     )
       ? 'off'
       : 'default',
+    findMaxTokens: runsFind ? findLimit : null,
     pr: args.pr,
     startedAt,
     ...state,
@@ -459,7 +460,7 @@ export async function runReplay(args: ReplayArgs, io: ReplayIo): Promise<number>
         cacheOffModels: io.env.AI_REVIEW_CACHE_OFF_MODELS,
         reasoning: stage === 'find' ? findTuning.reasoning : undefined,
       }),
-      ...(stage === 'find' && findLimit !== undefined ? { maxCompletionTokens: findLimit } : {}),
+      ...(stage === 'find' ? { maxCompletionTokens: findLimit } : {}),
     };
   };
 
