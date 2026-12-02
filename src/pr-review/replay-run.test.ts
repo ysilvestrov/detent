@@ -211,7 +211,7 @@ describe('replay --record', () => {
 
     const lines = readRecord(path);
     expect(lines.map((l) => l.type)).toEqual(['call', 'run']);
-    expect(lines[1]).toMatchObject({ exit: 5, error: 'OpenAI returned an empty completion', head: repo.head });
+    expect(lines[1]).toMatchObject({ exit: 5, error: 'OpenAI returned an empty completion (finish_reason: stop; output 5 tokens; limit 32000)', head: repo.head });
   });
 
   it('replaces the key in the recorded error', async () => {
@@ -290,13 +290,13 @@ describe('replay executor pinning', () => {
       OPENROUTER_API_KEY: KEY,
       AI_REVIEW_MODEL: 'f/model',
       AI_REVIEW_VERIFY_MODEL: 'v/model',
-      AI_REVIEW_FIND_MAX_TOKENS: '32000',
+      AI_REVIEW_FIND_MAX_TOKENS: '5000',
       AI_REVIEW_FIND_REASONING: 'low',
     };
     const { code } = await replay({}, { fetchFn, env });
 
     expect(code).toBe(0);
-    expect([bodyOf(bodies[0]!).max_completion_tokens, bodyOf(bodies[0]!).reasoning]).toEqual([32000, { effort: 'low' }]);
+    expect([bodyOf(bodies[0]!).max_completion_tokens, bodyOf(bodies[0]!).reasoning]).toEqual([5000, { effort: 'low' }]);
     expect([bodyOf(bodies[1]!).max_completion_tokens, bodyOf(bodies[1]!).reasoning]).toEqual([8000, undefined]);
   });
 
@@ -305,7 +305,19 @@ describe('replay executor pinning', () => {
     const env = { OPENROUTER_API_KEY: KEY, AI_REVIEW_MODEL: 'f/model', AI_REVIEW_VERIFY_MODEL: 'v/model' };
     await replay({}, { fetchFn, env });
 
-    expect([bodyOf(bodies[0]!).max_completion_tokens, bodyOf(bodies[0]!).reasoning]).toEqual([8000, undefined]);
+    expect([bodyOf(bodies[0]!).max_completion_tokens, bodyOf(bodies[0]!).reasoning]).toEqual([32000, undefined]);
+  });
+
+  it.each([
+    [{}, [12345, 8000]],
+    [{ AI_REVIEW_FIND_MAX_TOKENS: '5000' }, [5000, 8000]],
+  ])('takes the find limit from the config, and the variable over it: %j', async (env, limits) => {
+    const { fetchFn, bodies } = makeFetch();
+    const { cwd, head } = makeRepo();
+    writeFileSync(join(cwd, 'detent.json'), JSON.stringify({ prReview: { findMaxTokens: 12345 } }));
+    await runReplay({ pr: '1' }, { cwd, env: { OPENAI_API_KEY: KEY, ...env }, out: () => {}, err: () => {}, fetchFn, gh: stubGh(head) });
+
+    expect(bodies.map((b) => bodyOf(b).max_completion_tokens)).toEqual(limits);
   });
 
   it('refuses a reasoning effort outside openrouter with code 2 and no model call', async () => {

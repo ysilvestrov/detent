@@ -179,6 +179,12 @@ describe('prReview', () => {
   ])('openrouterOnly.find refuses %s', (_name, find) => {
     expect(pr({ openrouterOnly: { find } })).toEqual({ ok: false, error: 'detent.json: "prReview.openrouterOnly.find" must be a non-empty array of non-empty strings' });
   });
+  test.each([1, 32000])('findMaxTokens %d is kept', (findMaxTokens) => {
+    expect(pr({ findMaxTokens })).toEqual({ ok: true, config: { ...DEFAULTS, prReview: { findMaxTokens } } });
+  });
+  test.each([0, -1, 1.5, '8000', null, 2 ** 53])('findMaxTokens %j is refused', (findMaxTokens) => {
+    expect(pr({ findMaxTokens })).toEqual({ ok: false, error: 'detent.json: "prReview.findMaxTokens" must be a positive whole number' });
+  });
   test('an absent prReview leaves no field', () => {
     const r = parseConfig('{}');
     expect(r.ok && 'prReview' in r.config).toBe(false);

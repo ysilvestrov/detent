@@ -486,8 +486,14 @@ async function runReviewOnce(pr: PrContext, run: RunSettings, deps: ReviewDeps):
       deps.log(`::notice::Context budget: ${diffOnly.length} file(s) sent as diff only.`);
     }
 
+    const findMaxTokens = run.settings.configured.findMaxTokens;
     const found = await runFind(
-      { ...openaiDeps, model: run.findModel, extraBody: bodyOf(run.findModel, only?.find) },
+      {
+        ...openaiDeps,
+        model: run.findModel,
+        extraBody: bodyOf(run.findModel, only?.find),
+        ...(findMaxTokens === undefined ? {} : { maxCompletionTokens: findMaxTokens }),
+      },
       {
         instructions: run.settings.findPrompt,
         context,

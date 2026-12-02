@@ -17,6 +17,7 @@ import { openRecord, type RecordWriter, type RunLine } from './record.js';
 import { contextReader, filterReviewableFiles } from './review.js';
 import { checkFindingsPath, readFindings, saveFindings, type SavedFindings } from './saved-findings.js';
 import { ConfigError, loadSettings } from './settings.js';
+import { modelFetch } from './transport.js';
 import type { DroppedFinding, GatedFinding } from './types.js';
 import { EMPTY_USAGE, costUsd, formatCostLine, type Usage } from './usage.js';
 import { verifyAll } from './verify.js';
@@ -321,6 +322,7 @@ export async function runReplay(args: ReplayArgs, io: ReplayIo): Promise<number>
   const parsedTuning = parseFindTuning(io.env);
   if ('error' in parsedTuning) return usage(parsedTuning.error);
   const findTuning = parsedTuning;
+  const findLimit = findTuning.maxTokens ?? settings.configured.findMaxTokens;
   // A setting for a find this run does not make would be silently ignored, and the run would not be what was asked for.
   if (!runsFind && (findTuning.maxTokens !== undefined || findTuning.reasoning !== undefined)) {
     return usage('AI_REVIEW_FIND_MAX_TOKENS and AI_REVIEW_FIND_REASONING need a run that finds');
@@ -426,7 +428,7 @@ export async function runReplay(args: ReplayArgs, io: ReplayIo): Promise<number>
   let writeError: unknown = null;
   const fetchOnce: typeof fetch = (input, init) => {
     if (writeError !== null) throw new NonRetryableError('not sent: an earlier call line could not be written');
-    return (io.fetchFn ?? fetch)(input, init);
+    return (io.fetchFn ?? modelFetch)(input, init);
   };
   const stageDeps = (stage: 'find' | 'verify', model: string, only: string[] | null): OpenAiDeps => {
     // Present whenever a model is called: `--context-only` returns before any stage.
@@ -457,7 +459,7 @@ export async function runReplay(args: ReplayArgs, io: ReplayIo): Promise<number>
         cacheOffModels: io.env.AI_REVIEW_CACHE_OFF_MODELS,
         reasoning: stage === 'find' ? findTuning.reasoning : undefined,
       }),
-      ...(stage === 'find' && findTuning.maxTokens !== undefined ? { maxCompletionTokens: findTuning.maxTokens } : {}),
+      ...(stage === 'find' && findLimit !== undefined ? { maxCompletionTokens: findLimit } : {}),
     };
   };
 

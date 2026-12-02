@@ -1,3 +1,4 @@
+import { DeadlineError, MODEL_DEADLINE_MS, modelFetch } from './transport.js';
 import { parseUsage, type Usage } from './usage.js';
 
 /**
@@ -74,7 +75,7 @@ export async function callStructured(
   messages: ChatMessage[],
   format: JsonSchemaFormat,
   maxCompletionTokens: number = deps.maxCompletionTokens ?? DEFAULT_MAX_COMPLETION_TOKENS,
-): Promise<{ content: string; usage: Usage }> {
+): Promise<{ content: string; usage: Usage; detail: string }> {
   try {
     return await request(deps, messages, format, maxCompletionTokens);
   } catch (err) {
@@ -94,13 +95,31 @@ function scrubKey(err: unknown, key: string): unknown {
   return err instanceof NonRetryableError ? new NonRetryableError(message, err.usage) : new Error(message);
 }
 
+/**
+ * How a call ended, in brackets, for the message of a failure: `(finish_reason: length; output 8000 tokens, 8000 of
+ * them reasoning; limit 8000)`. It reaches a public PR comment, so it holds numbers and one checked code, never the
+ * model's own words: a refusal is named, not quoted.
+ */
+export function describeCompletion(p: { finishReason: unknown; usage: unknown; refusal: unknown; limit: number }): string {
+  const reason = typeof p.finishReason === 'string' && /^[a-z_]{1,32}$/.test(p.finishReason) ? p.finishReason : 'unknown';
+  const usage = (p.usage ?? {}) as { completion_tokens?: unknown; completion_tokens_details?: { reasoning_tokens?: unknown } | null };
+  const output = usage.completion_tokens;
+  const reasoning = usage.completion_tokens_details?.reasoning_tokens;
+  const tokens =
+    typeof output !== 'number'
+      ? 'tokens not reported'
+      : `output ${output} tokens${typeof reasoning === 'number' ? `, ${reasoning} of them reasoning` : ''}`;
+  const refused = typeof p.refusal === 'string' && p.refusal !== '' ? '; refused' : '';
+  return `(finish_reason: ${reason}; ${tokens}; limit ${p.limit}${refused})`;
+}
+
 async function request(
   deps: OpenAiDeps,
   messages: ChatMessage[],
   format: JsonSchemaFormat,
   maxCompletionTokens: number,
-): Promise<{ content: string; usage: Usage }> {
-  const fetchFn = deps.fetchFn ?? fetch;
+): Promise<{ content: string; usage: Usage; detail: string }> {
+  const fetchFn = deps.fetchFn ?? modelFetch;
   const sleep = deps.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
   const attempts = deps.attempts ?? 3;
   const name = deps.providerName ?? 'OpenAI';
@@ -132,7 +151,10 @@ async function request(
         // 429 `insufficient_quota`, which is NOT a throttle — retrying it three
         // times and reporting "failed after 3 attempts" hides the real cause
         // from whoever debugs the red check.
-        const text = await res.text().catch(() => '');
+        const text = await res.text().catch((err: unknown) => {
+          if (err instanceof DeadlineError) throw err;
+          return '';
+        });
         if (text.includes('insufficient_quota')) {
           throw new NonRetryableError(
             `${name} HTTP ${res.status}: quota exhausted for this API key — ${text.slice(0, 200)}`,
@@ -149,7 +171,7 @@ async function request(
         id?: string;
         model?: string;
         provider?: string;
-        choices?: Array<{ finish_reason?: string; message?: { content?: string } }>;
+        choices?: Array<{ finish_reason?: string; message?: { content?: string; refusal?: unknown } }>;
         usage?: unknown;
       };
       // A throw from the hook is not swallowed — a failed write must be seen — but it is not retried
@@ -189,18 +211,25 @@ async function request(
         },
         body.usage,
       );
+      const detail = describeCompletion({
+        finishReason: body.choices?.[0]?.finish_reason,
+        usage: body.usage,
+        refusal: body.choices?.[0]?.message?.refusal,
+        limit: maxCompletionTokens,
+      });
       if (!content) {
         // Measured in production 2026-09-23 (warsaw-beer-bot#691): a reasoning model can spend the
         // whole `max_completion_tokens` budget thinking and emit no content. The call
         // is billed for every one of those tokens, so the usage travels with the
         // failure.
-        throw new NonRetryableError(`${name} returned an empty completion`, parseUsage(body.usage));
+        throw new NonRetryableError(`${name} returned an empty completion ${detail}`, parseUsage(body.usage));
       }
       // Usage is read from the same response as the content, so a call can never
       // be published without being billed for in the footer.
-      return { content, usage: parseUsage(body.usage) };
+      return { content, usage: parseUsage(body.usage), detail };
     } catch (err) {
       if (err instanceof NonRetryableError) throw err;
+      if (err instanceof DeadlineError) throw new NonRetryableError(`${name} did not answer within ${MODEL_DEADLINE_MS / 60_000} min`);
       lastErr = err;
       if (attempt < attempts) await sleep(2 ** attempt * 100);
     }
