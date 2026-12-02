@@ -534,8 +534,6 @@ describe('runReview — each stage calls its own model', () => {
     expect(bodies[1]!.provider).toEqual({ require_parameters: true, only: ['openai', 'azure'], allow_fallbacks: false });
   });
 
-  // The replay flags add fields to the request through extraBody. CI never sets it, so its
-  // bodies must stay exactly what they were: same keys, same order, same values.
   it('gives the find alone the limit set in the config', async () => {
     const limits: unknown[] = [];
     const capture = (async (_url: string, init?: RequestInit) => {
@@ -556,6 +554,8 @@ describe('runReview — each stage calls its own model', () => {
     expect(limits).toEqual([12345, 8000]);
   });
 
+  // The replay flags add fields to the request through extraBody. CI never sets it, so its
+  // bodies must stay exactly what they were: same keys, same order, same values.
   it('sends the same find and verify bodies as before the replay flags', async () => {
     const bodies: string[] = [];
     const capture = (async (_url: string, init?: RequestInit) => {

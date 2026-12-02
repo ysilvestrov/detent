@@ -6,7 +6,8 @@ const VERIFY_BASE_USD = 0.19; // one verify of a #418 find by the baseline judge
 const REFERENCE_JUDGE = 'gpt-5.5';
 const DRAWS = [1, 2, 3];
 const SEP = '|';
-const DEFAULT_FIND_LIMIT = 8000;
+/** The limit of every batch that names none: the records were measured under it, and the product's own default has moved since. */
+export const DEFAULT_FIND_LIMIT = 8000;
 /** The second try at the models cut by the limit (spec, stage 2, item 7): first one draw each way, then two more for those that earned them. */
 export const SECOND_TRY = {
   107: { draws: [1], findMaxTokens: 32000, findReasoning: null },

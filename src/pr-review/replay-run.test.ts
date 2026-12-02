@@ -315,8 +315,10 @@ describe('replay executor pinning', () => {
     const { fetchFn, bodies } = makeFetch();
     const { cwd, head } = makeRepo();
     writeFileSync(join(cwd, 'detent.json'), JSON.stringify({ prReview: { findMaxTokens: 12345 } }));
-    await runReplay({ pr: '1' }, { cwd, env: { OPENAI_API_KEY: KEY, ...env }, out: () => {}, err: () => {}, fetchFn, gh: stubGh(head) });
+    const record = recordPath();
+    await runReplay({ pr: '1', record }, { cwd, env: { OPENAI_API_KEY: KEY, ...env }, out: () => {}, err: () => {}, fetchFn, gh: stubGh(head) });
 
+    expect(readRecord(record).at(-1)!.findMaxTokens).toBe(limits[0]);
     expect(bodies.map((b) => bodyOf(b).max_completion_tokens)).toEqual(limits);
   });
 

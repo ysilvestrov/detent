@@ -24,12 +24,19 @@ export function makeModelFetch(deadlineMs: number = MODEL_DEADLINE_MS): typeof f
       const url = new URL(String(input));
       const send = url.protocol === 'http:' ? httpRequest : httpsRequest; // https refuses any other scheme itself
       const body = String(init?.body ?? '');
-      const headers = { ...(init?.headers as Record<string, string> | undefined), 'Content-Length': Buffer.byteLength(body) };
+      const headers = {
+        // `fetch` sent both; a gateway may refuse a request that names no client.
+        'User-Agent': 'detent',
+        Accept: 'application/json',
+        ...(init?.headers as Record<string, string> | undefined),
+        'Content-Length': Buffer.byteLength(body),
+      };
 
       let expired: DeadlineError | null = null;
       const req = send(url, { method: init?.method ?? 'POST', headers });
       const timer = setTimeout(() => {
         expired = new DeadlineError('the model did not answer before the deadline');
+        reject(expired); // not left to an event: a request destroyed earlier emits none
         req.destroy(expired);
       }, deadlineMs);
 
@@ -37,11 +44,21 @@ export function makeModelFetch(deadlineMs: number = MODEL_DEADLINE_MS): typeof f
         clearTimeout(timer);
         reject(expired ?? err);
       });
+      // An unasked-for 101 closes the request with neither a response nor an error. A no-op once settled.
+      req.on('close', () => {
+        clearTimeout(timer);
+        reject(new Error('the connection closed without a response'));
+      });
       req.on('response', (res) => {
         const status = res.statusCode ?? 0;
-        res.on('close', () => clearTimeout(timer));
         const stream = bodyStream(res, () => expired, () => req.destroy());
-        resolve(new Response(NULL_BODY.includes(status) ? null : stream, { status }));
+        try {
+          resolve(new Response(NULL_BODY.includes(status) ? null : stream, { status }));
+        } catch (err) {
+          // `Response` takes 200-599 only, and a throw here would end the process.
+          reject(err);
+          req.destroy();
+        }
       });
       req.setSocketKeepAlive(true, KEEPALIVE_MS);
       req.end(body);
