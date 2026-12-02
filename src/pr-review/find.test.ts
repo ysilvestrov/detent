@@ -79,13 +79,30 @@ describe('runFind', () => {
   it('keeps the raw model output out of a JSON failure message', async () => {
     await expect(
       runFind(deps(respond('RAW_MARKER not json')), { instructions: 'x', context: 'y', prTitle: 'T', prBody: 'B' }),
-    ).rejects.toThrow(new Error('Pass-1 output could not be parsed as JSON'));
+    ).rejects.toThrow(new Error('Pass-1 output could not be parsed as JSON (finish_reason: unknown; tokens not reported; limit 32000)'));
   });
 
   it('keeps the raw model output out of a schema failure message', async () => {
     await expect(
       runFind(deps(respond('{"findings":[{"file":"RAW_MARKER"}]}')), { instructions: 'x', context: 'y', prTitle: 'T', prBody: 'B' }),
-    ).rejects.toThrow(new Error('Pass-1 output did not match the schema'));
+    ).rejects.toThrow(new Error('Pass-1 output did not match the schema (finish_reason: unknown; tokens not reported; limit 32000)'));
+  });
+
+  it('says why an answer cut by the limit could not be parsed', async () => {
+    const cut = (async () =>
+      ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          choices: [{ finish_reason: 'length', message: { content: '{"findings":[{"fi' } }],
+          usage: { prompt_tokens: 36117, completion_tokens: 9000, completion_tokens_details: { reasoning_tokens: 1934 } },
+        }),
+      }) as unknown as Response) as unknown as typeof fetch;
+    await expect(
+      runFind({ ...deps(cut), maxCompletionTokens: 9000 }, { instructions: 'x', context: 'y', prTitle: 'T', prBody: 'B' }),
+    ).rejects.toThrow(
+      new Error('Pass-1 output could not be parsed as JSON (finish_reason: length; output 9000 tokens, 1934 of them reasoning; limit 9000)'),
+    );
   });
 });
 

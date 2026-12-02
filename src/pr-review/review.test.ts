@@ -536,6 +536,26 @@ describe('runReview — each stage calls its own model', () => {
 
   // The replay flags add fields to the request through extraBody. CI never sets it, so its
   // bodies must stay exactly what they were: same keys, same order, same values.
+  it('gives the find alone the limit set in the config', async () => {
+    const limits: unknown[] = [];
+    const capture = (async (_url: string, init?: RequestInit) => {
+      limits.push(JSON.parse(init!.body as string).max_completion_tokens);
+      const content = [
+        JSON.stringify({ findings: [FINDING] }),
+        JSON.stringify({ verdicts: [{ index: 1, verdict: 'confirmed', evidence: 'line 2' }] }),
+      ][limits.length - 1];
+      return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content } }] }) } as unknown as Response;
+    }) as unknown as typeof fetch;
+
+    await runReview(
+      PR,
+      { ...RUN, settings: { ...RUN.settings, configured: { findMaxTokens: 12345 } } },
+      deps({ openaiFetch: capture, githubFetch: githubFetch(null).fetchFn }),
+    );
+
+    expect(limits).toEqual([12345, 8000]);
+  });
+
   it('sends the same find and verify bodies as before the replay flags', async () => {
     const bodies: string[] = [];
     const capture = (async (_url: string, init?: RequestInit) => {
@@ -570,7 +590,7 @@ describe('runReview — each stage calls its own model', () => {
     const parsed = bodies.map((b) => JSON.parse(b));
     expect(parsed[0]).toEqual({
       model: 'find-sentinel',
-      max_completion_tokens: 8000,
+      max_completion_tokens: 32000,
       response_format: {
         type: 'json_schema',
         json_schema: {

@@ -11,6 +11,8 @@ export interface PrReviewConfig {
   bodyInclude?: string[];
   findModel?: string;
   verifyModel?: string;
+  /** The output limit of the find call; the default is in `pr-review/find.ts`. */
+  findMaxTokens?: number;
   /** The OpenRouter executors each stage may run on; a measured row reproduces only with the same pin. */
   openrouterOnly?: { find?: string[]; verify?: string[] };
 }
@@ -50,7 +52,7 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
 
 const PR_REVIEW_LIST_KEYS = ['include', 'ignore', 'bodyExclude', 'bodyInclude'] as const;
 const PR_REVIEW_MODEL_KEYS = ['findModel', 'verifyModel'] as const;
-const PR_REVIEW_KEYS: readonly string[] = ['provider', 'openrouterOnly', ...PR_REVIEW_LIST_KEYS, ...PR_REVIEW_MODEL_KEYS];
+const PR_REVIEW_KEYS: readonly string[] = ['provider', 'openrouterOnly', 'findMaxTokens', ...PR_REVIEW_LIST_KEYS, ...PR_REVIEW_MODEL_KEYS];
 const OPENROUTER_ONLY_KEYS = ['find', 'verify'] as const;
 
 function parsePrReview(v: unknown): { ok: true; value: PrReviewConfig } | { ok: false; error: string } {
@@ -81,6 +83,13 @@ function parsePrReview(v: unknown): { ok: true; value: PrReviewConfig } | { ok: 
       return { ok: false, error: `detent.json: "prReview.${key}" must be a non-empty string` };
     }
     out[key] = m;
+  }
+  if (Object.hasOwn(v, 'findMaxTokens')) {
+    const n = v.findMaxTokens;
+    if (typeof n !== 'number' || !Number.isSafeInteger(n) || n < 1) {
+      return { ok: false, error: 'detent.json: "prReview.findMaxTokens" must be a positive whole number' };
+    }
+    out.findMaxTokens = n;
   }
   if (Object.hasOwn(v, 'openrouterOnly')) {
     const only = v.openrouterOnly;
