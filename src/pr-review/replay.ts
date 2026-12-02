@@ -388,7 +388,8 @@ export async function runReplay(args: ReplayArgs, io: ReplayIo): Promise<number>
   /** Set when the run ended 0 but not whole; it goes on the `run` line. */
   let runError: string | null = null;
   // What the `run` line reports. Filled in as the run learns it, so a failure still leaves what was known.
-  const state: Pick<RunLine, 'head' | 'base' | 'diffOnly' | 'raised' | 'gated' | 'dropped' | 'results'> = {
+  const state: Pick<RunLine, 'findMaxTokens' | 'head' | 'base' | 'diffOnly' | 'raised' | 'gated' | 'dropped' | 'results'> = {
+    findMaxTokens: null,
     head: null,
     base: null,
     diffOnly: [],
@@ -409,7 +410,6 @@ export async function runReplay(args: ReplayArgs, io: ReplayIo): Promise<number>
     )
       ? 'off'
       : 'default',
-    findMaxTokens: runsFind ? findLimit : null,
     pr: args.pr,
     startedAt,
     ...state,
@@ -632,6 +632,7 @@ export async function runReplay(args: ReplayArgs, io: ReplayIo): Promise<number>
     if (args.contextOnly) return EXIT.ok;
 
     const { findModel } = chosen!;
+    state.findMaxTokens = findLimit;
     const found = await runFind(stageDeps('find', findModel, pins.find), {
       instructions: settings.findPrompt,
       context,
