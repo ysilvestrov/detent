@@ -26,7 +26,7 @@ export interface RunLine {
   verifyModel: string | null;
   only: { find: string[] | null; verify: string[] | null };
   cacheMode: string;
-  /** The output limit the find request carried. Null when the run does not find. */
+  /** The output limit the find request carried. Null when no find request was made. */
   findMaxTokens: number | null;
   pr: string;
   /** Null when the run failed before the head was known. */

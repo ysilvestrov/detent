@@ -214,6 +214,16 @@ describe('replay --record', () => {
     expect(lines[1]).toMatchObject({ exit: 5, error: 'OpenAI returned an empty completion (finish_reason: stop; output 5 tokens; limit 32000)', head: repo.head });
   });
 
+  it('records no find limit when there was nothing to review', async () => {
+    const record = recordPath();
+    const { fetchFn, bodies } = makeFetch();
+    const { cwd, head } = makeRepo();
+    writeFileSync(join(cwd, 'detent.json'), JSON.stringify({ prReview: { include: ['none/**'] } }));
+    await runReplay({ pr: '1', record }, { cwd, env: { OPENAI_API_KEY: KEY }, out: () => {}, err: () => {}, fetchFn, gh: stubGh(head) });
+
+    expect([bodies.length, readRecord(record).at(-1)!.findMaxTokens]).toEqual([0, null]);
+  });
+
   it('replaces the key in the recorded error', async () => {
     const path = recordPath();
     const { fetchFn } = makeFetch({ review_findings: () => new Response(`bad key ${KEY}`, { status: 400 }) });
