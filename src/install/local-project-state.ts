@@ -205,7 +205,7 @@ export function locateLocalProjectStateAt(input: LocalProjectStateAtInput): Loca
 
 /** Production entry point: only the operating system's canonical LOCALAPPDATA is trusted. */
 export function locateLocalProjectState(cwd = process.cwd()): LocalProjectStateResult {
-  if (process.platform !== 'win32') return { status: 'unsafe', reason: 'local project state lookup is Windows-only' };
+  if (process.platform !== 'win32') return { status: 'not-found', reason: 'local project state lookup is Windows-only' };
   const localAppData = process.env.LOCALAPPDATA;
   if (!localAppData) return { status: 'not-found', reason: 'LOCALAPPDATA is unavailable' };
   try { canonicalDirectory(localAppData, 'local application data'); }

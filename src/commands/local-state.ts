@@ -33,7 +33,6 @@ type ParseResult = { ok: true; options: DoctorOptions } | { ok: false; error: st
 
 /** Finds a canonical checkout by its installed manifest without invoking Git. */
 export function findInstalledDeliveryRoot(cwd: string): string | null {
-  if (process.platform !== 'win32') return null;
   try {
     let current = checkedNativePath(cwd, 'current working directory');
     if (!lstatSync(current).isDirectory()) return null;
