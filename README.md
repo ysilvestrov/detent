@@ -56,6 +56,7 @@ never run `npx detent`, always use the scoped name. The binary is still called `
 ```
 npm i -D @ysilvestrov/detent
 npx -y @ysilvestrov/detent install [--claude] [--agents] [--dry-run] [--superpowers yes|no]
+    [--hosts codex-cli,codex-desktop,agy] [--permissions ask|apply|skip]
 ```
 
 One-off, without adding the dependency: `npx -y @ysilvestrov/detent install`.
@@ -108,7 +109,18 @@ What install writes, and its rules:
 Exit codes: 0 — done (`--dry-run` included); 2 — a usage error, not a git repository, an
 unreadable manifest or `detent.json`, or `CLAUDE.md` and `AGENTS.md` (or the two skill
 directories) being one file on disk through a link, in which case install one target only;
-4 — a preflight conflict, checkout files unchanged; 6 — requested permission setup is incomplete. Check the command output for delivery status and any pending recovery.
+4 — a preflight conflict, checkout files unchanged; 6 — the files are delivered, but permission
+setup for an agent host is incomplete. Check the command output for delivery status and any
+pending recovery.
+
+**Exit 6 without `--hosts` (from 0.6.0).** When the targets include `--agents` (the default) and
+`--hosts` is not given, an interactive terminal asks which agent hosts the project uses; outside one,
+no host is chosen. With no host chosen, install still writes every file but prints
+`agents: files delivered; no host selected; permission setup incomplete` and exits 6, where 0.5.x
+exited 0. A script or CI step that runs install and expects 0 must change: pass `--claude` alone if
+it needs no `.agents/` files, or pass `--hosts agy` if the project uses Antigravity: detent sets up no
+permission for it, prints the manual steps and exits 0. `--hosts codex-cli` or `codex-desktop` asks for project permission
+(see the next section) and exits 6 until it is granted.
 
 ### Project permission for Codex cross-review
 
