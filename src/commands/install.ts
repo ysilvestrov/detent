@@ -286,6 +286,8 @@ const onDisk = (root: string, path: string) => join(root, ...path.split('/'));
 function readPermissionConfig(root: string): Buffer | null {
   const directory = join(root, '.codex');
   const aliases = (parent: string, expected: string) => {
+    // On Linux the native lookup and canonical-path checks below distinguish case variants.
+    if (process.platform === 'linux') return;
     let names: string[];
     try { names = readdirSync(parent); }
     catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }

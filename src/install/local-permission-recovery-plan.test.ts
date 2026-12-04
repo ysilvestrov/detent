@@ -1,3 +1,4 @@
+import { join, resolve } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { rebuildPendingPermissionProposal, type PendingPermissionRecoveryInput } from './local-permission-recovery-plan.js';
 import { checkoutReceiptHash, type CheckoutReceipt, type ProtectedRecord } from '../runtime/project-record.js';
@@ -31,7 +32,7 @@ describe('pending local permission recovery planning', () => {
 
   test('reconstructs an interrupted verified upgrade before-image from its previous receipt', () => {
     const input = checkpoint();
-    const previousPin = { ...input.pin, entrypoint: 'C:\\previous\\cli.js' };
+    const previousPin = { ...input.pin, entrypoint: resolve('previous', 'cli.js') };
     const previous = planLocalCodexConfig({ mode: 'setup', current: null, pin: previousPin,
       ownedBlockHash: null, tracked: false, history: null });
     if (!('after' in previous) || previous.after === null || previous.ownedBlockHash === null) throw new Error('previous setup failed');
@@ -48,7 +49,7 @@ describe('pending local permission recovery planning', () => {
     input.intent.steps[0]!.afterHash = sha256(next.after);
     Object.assign(input, { currentConfig: previous.after, observed: [{ path: '.codex/config.toml', bytes: previous.after }] });
     expect(rebuildPendingPermissionProposal(input).ok).toBe(true);
-    input.intent.previousPin = { ...receipt.pin, nodeExecutable: 'C:\\different-node.exe' };
+    input.intent.previousPin = { ...receipt.pin, nodeExecutable: resolve('different-node.exe') };
     expect(rebuildPendingPermissionProposal(input)).toMatchObject({ ok: false, reason: expect.stringContaining('previous receipt') });
   });
 
@@ -83,17 +84,19 @@ describe('pending local permission recovery planning', () => {
 function checkpoint(): PendingPermissionRecoveryInput {
   const config = Buffer.from('# already written\n');
   const generation = '12345678-1234-4123-8123-123456789abc';
+  const root = resolve('repo');
+  const nodeExecutable = resolve('node.exe');
   return {
-      intent: { root: 'C:\\repo', pin: { version: '1.2.3', digest: 'a'.repeat(64), generation, nodeExecutable: 'C:\\node.exe' },
+      intent: { root, pin: { version: '1.2.3', digest: 'a'.repeat(64), generation, nodeExecutable },
         previousPin: null, previousReceiptHash: null, generation, completed: 1, steps: [{ subject: 'codexConfig', path: '.codex/config.toml', beforeHash: null, afterHash: sha256(config) }],
         ownedBlockHashes: { agents: null, claude: null, configIgnore: 'b'.repeat(64), codexConfig: 'c'.repeat(64) } } as never,
       observed: [{ path: '.codex/config.toml', bytes: config }, { path: 'AGENTS.md', bytes: Buffer.from('unchanged\n') }],
       delivery: { ok: true, actions: [{ kind: 'unchanged', subject: 'block', path: 'AGENTS.md' }], notes: [], devCycleLine: {} },
       currentConfig: config, tracked: false,
-      binding: { mainRoot: 'C:\\repo', gitCommonDir: 'C:\\repo\\.git', gitCommonIdentity: { dev: '1', ino: '2' }, gitExecutable: 'C:\\git.exe' },
-      capability: { version: '1.2.3', digest: 'a'.repeat(64), reviewers: [{ provider: 'anthropic', id: 'claude', executable: 'C:\\claude.exe', model: 'claude-haiku-5-5' }] },
-      scope: { consumerScope: 'codex-local-project', setupPolicy: 'local-config-v1', nodeExecutable: 'C:\\node.exe' },
-      pin: { node: 'C:\\node.exe', entrypoint: 'C:\\pkg\\cli.js', registration: 'C:\\reg.json' },
+      binding: { mainRoot: root, gitCommonDir: join(root, '.git'), gitCommonIdentity: { dev: '1', ino: '2' }, gitExecutable: resolve('git.exe') },
+      capability: { version: '1.2.3', digest: 'a'.repeat(64), reviewers: [{ provider: 'anthropic', id: 'claude', executable: resolve('claude.exe'), model: 'claude-haiku-5-5' }] },
+      scope: { consumerScope: 'codex-local-project', setupPolicy: 'local-config-v1', nodeExecutable },
+      pin: { node: nodeExecutable, entrypoint: resolve('pkg', 'cli.js'), registration: resolve('reg.json') },
       generationPlan: { kind: 'reuse', previousGeneration: generation, generation }, expectedRevision: 1,
       options: { targets: ['agents'], hosts: ['codex-cli'], superpowers: null },
     };
