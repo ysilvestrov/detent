@@ -108,7 +108,15 @@ What install writes, and its rules:
 Exit codes: 0 — done (`--dry-run` included); 2 — a usage error, not a git repository, an
 unreadable manifest or `detent.json`, or `CLAUDE.md` and `AGENTS.md` (or the two skill
 directories) being one file on disk through a link, in which case install one target only;
-4 — a conflict, nothing written.
+4 — a preflight conflict, checkout files unchanged; 6 — requested permission setup is incomplete. Check the command output for delivery status and any pending recovery.
+
+### Project permission for Codex cross-review
+
+On the supported Windows Codex CLI 0.166.0 setup, run the installed `detent install --hosts codex-cli` in your project from an interactive terminal. The installer checks the existing `.codex` directory and the local Node, Git, Codex, and Claude executables. It shows the exact proposed changes and asks for project consent before configuring `detent.cross_review`. Start a new local Codex session in the same checkout and use the `detent-cross-review` skill to review a committed spec or code diff through Claude.
+
+Detent reuses the saved consent while the approved scope and runtime still match. Upgrading the runtime can require fresh consent. Outside a terminal, an eligible install saves an exact proposal and prints the command for applying it interactively. `detent doctor --hosts codex-cli --json` reports local readiness and reports live client verification separately. `detent permissions revoke` disables admission for the project and removes verified Detent approvals from its registered checkouts.
+
+The live acceptance test covered two successful reviews in one new Codex CLI session after a single install consent. Availability in a specific Desktop or IDE session requires its own live check. Claude needs a working sign-in, and reviews may consume its account quota.
 
 ### Claude Code plugin (second path)
 
