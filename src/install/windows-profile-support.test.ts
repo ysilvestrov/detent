@@ -8,6 +8,7 @@ import { withProtectedPackageLock } from '../runtime/store.js';
 import { checkWindowsWorkspaceSupportWithEvidence, type WindowsWorkspaceSupportInput, type WindowsWorkspaceSupportEvidence } from './windows-profile-support.js';
 
 const fixtures: string[] = [];
+const windows = process.platform === 'win32';
 const supportedCodexVersion = '0.166.0';
 const digest = (path: string) => sha256(requireBytes(path));
 function requireBytes(path: string) { return readFileSync(path); }
@@ -50,7 +51,7 @@ function fixture() {
 afterEach(() => { for (const path of fixtures.splice(0)) rmSync(path, { recursive: true, force: true }); });
 
 describe('Windows workspace static support', () => {
-  test('allows a canonical planned candidate with absent protected targets and absent config', () => {
+  test.skipIf(!windows)('allows a canonical planned candidate with absent protected targets and absent config', () => {
     const f = fixture();
     rmSync(f.dataRoot, { recursive: true, force: true });
 
@@ -60,7 +61,7 @@ describe('Windows workspace static support', () => {
     expect(existsSync(f.dataRoot)).toBe(false);
   });
 
-  test('verifies the exact package generation after publication without executing it', async () => {
+  test.skipIf(!windows)('verifies the exact package generation after publication without executing it', async () => {
     const f = fixture();
     mkdirSync(f.dataRoot, { recursive: true });
     const contents = { 'package.json': Buffer.from(JSON.stringify({ name: '@ysilvestrov/detent', version: f.input.runtime.version })),
@@ -79,7 +80,7 @@ describe('Windows workspace static support', () => {
     expect(result.kind).toBe('candidate-verified');
   });
 
-  test('requires an existing ordinary .codex directory even when config is absent', () => {
+  test.skipIf(!windows)('requires an existing ordinary .codex directory even when config is absent', () => {
     const f = fixture();
     rmSync(join(f.root, '.codex'), { recursive: true, force: true });
 
@@ -89,16 +90,30 @@ describe('Windows workspace static support', () => {
     if (result.kind === 'needs-action') expect(result.reason).toMatch(/\.codex.*exist/i);
   });
 
-  test.each(['wrong-codex-hash', 'unknown-host', 'unknown-profile', 'known-deny'] as const)('fails closed for %s', item => {
+  test.skipIf(windows)('declines static support on non-Windows hosts', () => {
+    const f = fixture();
+
+    expect(checkWindowsWorkspaceSupportWithEvidence(f.input, f.evidence)).toEqual({
+      kind: 'needs-action', reason: 'Windows workspace support is available only on Windows',
+    });
+  });
+
+  test.each(['unknown-host', 'unknown-profile', 'known-deny'] as const)('fails closed for %s', item => {
     const f = fixture();
     const input = item === 'unknown-host' ? { ...f.input, host: 'unknown' as const }
       : item === 'unknown-profile' ? { ...f.input, profileAssumption: 'unknown' as const }
         : item === 'known-deny' ? { ...f.input, knownManagedDeny: 'deny' as const } : f.input;
-    const evidence = item === 'wrong-codex-hash' ? { ...f.evidence, codexSha256: 'f'.repeat(64) } : f.evidence;
-
-    const result = checkWindowsWorkspaceSupportWithEvidence(input, evidence);
+    const result = checkWindowsWorkspaceSupportWithEvidence(input, f.evidence);
 
     expect(result.kind).toBe('needs-action');
+  });
+
+  test.skipIf(!windows)('rejects a Codex executable that differs from the reviewed checksum', () => {
+    const f = fixture();
+
+    expect(checkWindowsWorkspaceSupportWithEvidence(f.input, { ...f.evidence, codexSha256: 'f'.repeat(64) })).toEqual({
+      kind: 'needs-action', reason: 'Codex CLI 0.166.0 checksum does not match the reviewed release',
+    });
   });
 
   test.each(['version', 'digest', 'generation'] as const)('rejects malformed runtime %s before path construction', field => {
@@ -113,7 +128,7 @@ describe('Windows workspace static support', () => {
     if (result.kind === 'needs-action') expect(result.reason).toMatch(/invalid.*version.*digest.*generation/i);
   });
 
-  test.each(['checkout', 'temporary'] as const)('rejects protected paths below a %s root', kind => {
+  test.skipIf(!windows).each(['checkout', 'temporary'] as const)('rejects protected paths below a %s root', kind => {
     const f = fixture();
     const unsafeDataRoot = join(kind === 'checkout' ? f.root : f.tempRoot, 'nested-data', 'detent');
     const localAppDataRoot = dirname(unsafeDataRoot);
@@ -128,7 +143,7 @@ describe('Windows workspace static support', () => {
     expect(result.kind).toBe('needs-action');
   });
 
-  test('rejects protected paths inside any registered checkout, including an offline sibling', () => {
+  test.skipIf(!windows)('rejects protected paths inside any registered checkout, including an offline sibling', () => {
     const f = fixture();
     const sibling = join(f.base, 'other-repo'); mkdirSync(join(sibling, '.git'), { recursive: true });
     const unsafeDataRoot = join(sibling, 'AppData', 'Local', 'detent');
@@ -145,7 +160,7 @@ describe('Windows workspace static support', () => {
     expect(result.kind).toBe('needs-action');
   });
 
-  test('rejects a hard-linked executable', () => {
+  test.skipIf(!windows)('rejects a hard-linked executable', () => {
     const f = fixture();
     const alias = join(f.binaryRoot, 'node-copy.exe'); linkSync(f.nodeExecutable, alias);
     const input = { ...f.input, nodeExecutable: alias };
@@ -156,7 +171,7 @@ describe('Windows workspace static support', () => {
     expect(result.kind).toBe('needs-action');
   });
 
-  test('rejects a case-aliased native executable path', () => {
+  test.skipIf(!windows)('rejects a case-aliased native executable path', () => {
     const f = fixture();
     const alias = f.nodeExecutable.replace('node.exe', 'NODE.EXE');
 

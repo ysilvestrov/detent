@@ -1,4 +1,7 @@
 import { expect, test } from 'vitest';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { discoverWindowsRuntime } from './windows-runtime-discovery.js';
 
 const roots = { checkoutRoots: [], gitRoots: [], tempRoots: [] } as const;
@@ -8,9 +11,17 @@ test('does not claim a runtime on a non-Windows host', () => {
     kind: 'needs-action', reason: 'Windows runtime discovery is available only on Windows' });
 });
 
-test('requires the caller to supply existing writable exclusions before discovery', () => {
-  const result = discoverWindowsRuntime({ ...roots, platform: 'win32', env: { LOCALAPPDATA: 'C:\\Users\\fixture\\AppData\\Local', PATH: '' },
-    execPath: 'C:\\Program Files\\nodejs\\node.exe' });
-  expect(result.kind).toBe('needs-action');
-  if (result.kind === 'needs-action') expect(result.reason).toMatch(/local application data|missing|canonical/i);
+test.skipIf(process.platform !== 'win32')('requires the caller to supply existing writable exclusions before discovery', () => {
+  const localAppData = mkdtempSync(join(tmpdir(), 'detent-runtime-discovery-'));
+  try {
+    const canonicalLocalAppData = realpathSync.native(localAppData);
+    const result = discoverWindowsRuntime({
+      ...roots, env: { LOCALAPPDATA: canonicalLocalAppData, PATH: '' },
+      checkoutRoots: [join(canonicalLocalAppData, 'missing-checkout')],
+    });
+
+    expect(result).toEqual({ kind: 'needs-action', reason: 'writable exclusion 1 is missing' });
+  } finally {
+    rmSync(localAppData, { recursive: true, force: true });
+  }
 });

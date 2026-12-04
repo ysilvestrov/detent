@@ -6,7 +6,7 @@ import type { ProjectBinding, Scope } from '../runtime/project-record.js';
 import { withProjectWriter } from '../runtime/project-writer.js';
 import type { ProtectedCapability } from '../mcp/registration.js';
 import { projectRegistrationPath } from '../runtime/project-writer.js';
-import { locateLocalProjectStateAt } from './local-project-state.js';
+import { locateLocalProjectState, locateLocalProjectStateAt } from './local-project-state.js';
 
 const fixtures: string[] = [];
 const consent = { source: 'interactive-user', operatorAssumption: ':workspace' } as const;
@@ -40,7 +40,11 @@ function locate(f: Awaited<ReturnType<typeof fixture>>, overrides: Record<string
   return locateLocalProjectStateAt({ cwd: f.cwd, localAppDataRoot: f.appData, dataRoot: f.dataRoot, tempRoot: f.tempRoot, ...overrides });
 }
 
-describe('read-only local project locator', () => {
+test.skipIf(process.platform === 'win32')('declines local project lookup on non-Windows hosts', () => {
+  expect(locateLocalProjectState()).toEqual({ status: 'not-found', reason: 'local project state lookup is Windows-only' });
+});
+
+describe.skipIf(process.platform !== 'win32')('read-only local project locator', () => {
   test('finds the one exact registered project containing canonical cwd without starting Git', async () => {
     const f = await fixture();
 
@@ -122,6 +126,6 @@ describe('read-only local project locator', () => {
     const result = locate(f, { localAppDataRoot, dataRoot,
       ...(kind === 'checkout' ? { cwd: join(f.checkout, 'nested', 'directory') } : {}) });
 
-    expect(result.status).toBe('unsafe');
+    expect(result).toMatchObject({ status: 'unsafe', reason: expect.stringMatching(/overlaps/i) });
   });
 });
