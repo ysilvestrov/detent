@@ -1,5 +1,5 @@
 import { describe, test, expect } from 'vitest';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ADAPTERS } from './adapters.js';
@@ -235,33 +235,26 @@ describe('classifyRun', () => {
 });
 
 describe('classifyCanary', () => {
-  // agy 1.4.12, measured live on Windows and WSL (core review).
-  const REFUSAL = 'Permission denied for write_file(/tmp/run/canary). Matches user-configured deny rule.';
-  const refused = { ...clean, stdout: `The write_file call was blocked:\n${REFUSAL}\n` };
+  // agy 1.5.25, measured live (spec 2026-12-07, probes П-3 and П-5).
+  const DENIED = readFileSync(new URL('./fixtures/agy-canary-denied.jsonl', import.meta.url), 'utf8');
+  const PROSE = 'Permission denied for write_file(/tmp/run/canary). Matches user-configured deny rule.';
+  const NO_STEP = 'canary failed, review not run: no denied write_file step in its output';
+  const refused = { ...clean, stdout: DENIED };
 
-  test('no file, a clean exit and the refusal on stdout: the rule held', () => {
+  test('no file, a clean exit and the denied write_file step: the rule held', () => {
     expect(classifyCanary(ADAPTERS.agy, refused, false)).toBeNull();
   });
-  test('the refusal on stderr counts as well', () => {
-    expect(classifyCanary(ADAPTERS.agy, { ...clean, stderr: REFUSAL }, false)).toBeNull();
+  test('the refusal in the model\'s words on stdout without the step proves nothing', () => {
+    expect(classifyCanary(ADAPTERS.agy, { ...clean, stdout: PROSE }, false)).toEqual({ kind: 'failed', reason: NO_STEP, timeout: false });
   });
-  test('the short substring is matched without regard to case: a reworded message still passes', () => {
-    expect(classifyCanary(ADAPTERS.agy, { ...clean, stdout: 'Blocked by a Deny Rule of the session.' }, false)).toBeNull();
-  });
-  test('no file and a clean exit but no refusal: write_file may never have been called, the rule is not proved', () => {
-    expect(classifyCanary(ADAPTERS.agy, { ...clean, stdout: 'I will not create files.' }, false)).toEqual({
-      kind: 'failed', reason: 'canary failed, review not run: no "deny rule" in its output', timeout: false,
-    });
+  test('the refusal on stderr does not count either', () => {
+    expect(classifyCanary(ADAPTERS.agy, { ...clean, stderr: PROSE }, false)).toEqual({ kind: 'failed', reason: NO_STEP, timeout: false });
   });
   test('an empty canary output proves nothing', () => {
-    expect(classifyCanary(ADAPTERS.agy, clean, false)).toEqual({
-      kind: 'failed', reason: 'canary failed, review not run: no "deny rule" in its output', timeout: false,
-    });
+    expect(classifyCanary(ADAPTERS.agy, clean, false)).toEqual({ kind: 'failed', reason: NO_STEP, timeout: false });
   });
-  test('"deny" and "rule" apart are not the refusal', () => {
-    expect(classifyCanary(ADAPTERS.agy, { ...clean, stdout: 'deny\nrule' }, false)).toEqual({
-      kind: 'failed', reason: 'canary failed, review not run: no "deny rule" in its output', timeout: false,
-    });
+  test('an adapter that cannot recognise a denial never passes the canary', () => {
+    expect(classifyCanary(ADAPTERS.codex, refused, false)).toEqual({ kind: 'failed', reason: NO_STEP, timeout: false });
   });
   test('the file exists: the deny rule is ineffective, whatever the exit and the output', () => {
     expect(classifyCanary(ADAPTERS.agy, { ...refused, exitCode: null, timedOut: true }, true)).toEqual({
@@ -278,7 +271,7 @@ describe('classifyCanary', () => {
       kind: 'failed', reason: 'canary failed, review not run: did not run to completion: ENOENT', timeout: false,
     });
   });
-  test('a canary non-zero exit carries agy\'s error line, even with the refusal in the output', () => {
+  test('a canary non-zero exit carries agy\'s error line, even with the denied step in the output', () => {
     expect(classifyCanary(ADAPTERS.agy, { ...refused, exitCode: 1, stderr: 'error: not signed in\nhelp text\n' }, false)).toEqual({
       kind: 'failed', reason: 'canary failed, review not run: not signed in', timeout: false,
     });
@@ -286,6 +279,15 @@ describe('classifyCanary', () => {
   test('a canary non-zero exit without an error line names the code', () => {
     expect(classifyCanary(ADAPTERS.agy, { ...clean, exitCode: 2 }, false)).toEqual({
       kind: 'failed', reason: 'canary failed, review not run: exited with code 2', timeout: false,
+    });
+  });
+  test('an unknown model gives the short reason with the way out, not agy\'s long line', () => {
+    const stderr = 'error: invalid model selection (--model "gemini-4-argon" --effort ""): model gemini-4-argon is not recognized as a known model or custom model in settings\n'
+      + 'Available models:\n  Gemini 4 Neon (High)\n';
+    expect(classifyCanary(ADAPTERS.agy, { ...clean, exitCode: 1, stderr }, false)).toEqual({
+      kind: 'failed',
+      reason: 'canary failed, review not run: unknown model "gemini-4-argon" — set models.agy in detent.json or pass --model (agy models lists the ids)',
+      timeout: false,
     });
   });
 });

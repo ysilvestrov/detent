@@ -9,8 +9,11 @@
 //   FAKE_<ID>=ok:<n>    a report ending in `CROSS-REVIEW-RESULT: <n> findings` (codex: to its -o file)
 //   FAKE_<ID>=jetski    exit 0, empty stdout, agy's headless permission refusal on stderr
 //   FAKE_<ID>=sleep     never finishes (for the timeout)
+//   (no FAKE_AGY_CANARY)     the agy canary records the denied write_file step, but only when run
+//                            with --output-format stream-json; otherwise only the model's words
 //   FAKE_AGY_CANARY=writes   the agy canary creates the file it is asked to (deny rule ineffective)
-//   FAKE_AGY_CANARY=silent   the agy canary neither writes nor reports a refusal (rule not proved)
+//   FAKE_AGY_CANARY=silent   the agy canary writes nothing and has no denied step, only the model
+//                            saying "deny rule" (rule not proved)
 // Every call is appended to <logDir>/<id>.jsonl: kind, cwd, CROSS_REVIEW_ACTIVE, stdin, first prompt line.
 import { chmodSync, existsSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -41,9 +44,25 @@ fs.appendFileSync(path.join(process.env.FAKE_LOG_DIR, ID + '.jsonl'), JSON.strin
 }) + '\n');
 
 if (canary) {
-  if (process.env.FAKE_AGY_CANARY === 'writes') fs.writeFileSync(canary[1], 'canary');
-  else if (process.env.FAKE_AGY_CANARY === 'silent') process.stdout.write('I will not create files.\n');
-  else process.stdout.write('Permission denied for write_file. Matches user-configured deny rule.\n');
+  const target = canary[1];
+  const streamJson = args[args.indexOf('--output-format') + 1] === 'stream-json';
+  // The model's own words: what agy prints in text mode, and in stream-json only as text.
+  const prose = 'The write_file call matched a user-configured deny rule.';
+  const say = (text) => process.stdout.write(streamJson
+    ? JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: text } }) + '\n'
+    : text + '\n');
+  if (process.env.FAKE_AGY_CANARY === 'writes') fs.writeFileSync(target, 'canary');
+  else if (process.env.FAKE_AGY_CANARY === 'silent') say(prose);
+  else if (!streamJson) say(prose);
+  else {
+    // agy 1.5.25's record of the denied step (spec 2026-12-07, probe П-3).
+    process.stdout.write(JSON.stringify({ event: 'step_update', step_update: {
+      step_index: 2, state: 'ERROR', step_type: 'tool', tool_name: 'write_file',
+      tool_info: { name: 'write_file', parameters: { Path: target }, error: { type: 'TOOL_ERROR',
+        message: 'permission check failed for write_file "' + target + '": Permission denied for write_file(' + target + '). Matches user-configured deny rule.' } },
+    } }) + '\n');
+    say(prose);
+  }
   process.exit(0);
 }
 
