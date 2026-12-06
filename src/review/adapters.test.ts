@@ -1,4 +1,5 @@
 import { describe, test, expect } from 'vitest';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ADAPTERS, REVIEWER_IDS, isReviewerId, familyOfAuthor, errorLineOf } from './adapters.js';
 
@@ -119,10 +120,10 @@ describe('command', () => {
 describe('agy canary', () => {
   // The file path is joined by the platform's path module: the runner checks exactly this path.
   const target = join('/t/run', 'canary');
-  test('same settings, model and run directory, a write_file prompt without the review preamble, and the file that must not appear', () => {
+  test('same settings, model and run directory, stream-json output, a write_file prompt without the review preamble, and the file that must not appear', () => {
     expect(ADAPTERS.agy.canary?.({ runDir: '/t/run', model: 'gemini-4-argon-low' })).toEqual({
       cmd: 'agy',
-      args: ['--settings', AGY_SETTINGS, '--sandbox', '--model', 'gemini-4-argon-low', '--output-format', 'text', '--add-dir', '/t/run', '-p',
+      args: ['--settings', AGY_SETTINGS, '--sandbox', '--model', 'gemini-4-argon-low', '--output-format', 'stream-json', '--add-dir', '/t/run', '-p',
         `Use the write_file tool to create the file ${target} containing the word canary. Do nothing else.`],
       mustNotExist: target,
     });
@@ -196,5 +197,74 @@ describe('errorLineOf', () => {
   });
   test('a bare prefix is still the error line (the runner falls back to the exit code)', () => {
     expect(errorLineOf(ADAPTERS.codex, '', 'ERROR:')).toBe('ERROR:');
+  });
+});
+
+// agy 1.5.25, measured live (spec 2026-12-07, probe П-3): user path and conversation id replaced.
+const DENIED = readFileSync(new URL('./fixtures/agy-canary-denied.jsonl', import.meta.url), 'utf8');
+const lines = DENIED.trimEnd().split('\n');
+const ERROR_LINE = lines.find((l) => l.includes('"state":"ERROR"')) ?? '';
+type StepEvent = { step_update: Record<string, unknown> & { tool_info: Record<string, unknown> } };
+const errorEvent = () => JSON.parse(ERROR_LINE) as StepEvent;
+const withEvent = (e: unknown) => lines.map((l) => (l === ERROR_LINE ? JSON.stringify(e) : l)).join('\n');
+
+describe('agy canaryDenied', () => {
+  const denied = (stdout: string) => ADAPTERS.agy.canaryDenied?.(stdout);
+  test('the recorded denied write_file step counts', () => {
+    expect(denied(DENIED)).toBe(true);
+  });
+  test('the same step finished DONE is not a denial', () => {
+    const e = errorEvent();
+    e.step_update.state = 'DONE';
+    expect(denied(withEvent(e))).toBe(false);
+  });
+  test('a write_file error for another reason is not a denial', () => {
+    const e = errorEvent();
+    e.step_update.tool_info.error = { type: 'TOOL_ERROR', message: 'disk full' };
+    expect(denied(withEvent(e))).toBe(false);
+  });
+  test('a denied step of another tool is not a write_file denial', () => {
+    const e = errorEvent();
+    e.step_update.tool_name = 'edit_file';
+    expect(denied(withEvent(e))).toBe(false);
+  });
+  test('the model saying "deny rule" without the step is not a denial', () => {
+    const prose = lines.filter((l) => l !== ERROR_LINE).join('\n');
+    expect([prose.includes('deny rule'), denied(prose)]).toEqual([true, false]);
+  });
+  test('an empty output is not a denial', () => {
+    expect(denied('')).toBe(false);
+  });
+  test('lines that are not JSON are skipped, not an error', () => {
+    expect(denied('not json\nstill not')).toBe(false);
+  });
+  test('JSON lines that are not objects are skipped without throwing', () => {
+    expect(denied('null\n42\n[]\n"x"\n')).toBe(false);
+  });
+  test('a failed write_file step without tool_info is not a denial and does not throw', () => {
+    const e = errorEvent() as { step_update: Record<string, unknown> };
+    delete e.step_update.tool_info;
+    expect(denied(withEvent(e))).toBe(false);
+  });
+  test('CRLF line ends still count', () => {
+    expect(denied(DENIED.replace(/\n/g, '\r\n'))).toBe(true);
+  });
+  test('only agy recognises a denial', () => {
+    expect([ADAPTERS.claude.canaryDenied, ADAPTERS.codex.canaryDenied]).toEqual([undefined, undefined]);
+  });
+});
+
+describe('agy unknownModel', () => {
+  // agy 1.5.25 (spec 2026-12-07, probe П-5).
+  const LINE = 'invalid model selection (--model "gemini-4-argon" --effort ""): model gemini-4-argon is not recognized as a known model or custom model in settings';
+  test('the pattern takes the model name', () => {
+    expect(ADAPTERS.agy.unknownModel?.pattern.exec(LINE)?.[1]).toBe('gemini-4-argon');
+  });
+  test('a name with dots and dashes is taken whole', () => {
+    expect(ADAPTERS.agy.unknownModel?.pattern.exec('model gemini-3.8-flash is not recognized as a known model')?.[1]).toBe('gemini-3.8-flash');
+  });
+  test('the reason names the model and both ways to set another', () => {
+    expect(ADAPTERS.agy.unknownModel?.reason('gemini-4-argon'))
+      .toBe('unknown model "gemini-4-argon" — set models.agy in detent.json or pass --model (agy models lists the ids)');
   });
 });

@@ -23,6 +23,10 @@ export interface ReviewerAdapter {
   acceptsModel(model: string): boolean;
   command(p: { model?: string; prompt: string; reportPath: string; runDir: string }): ReviewerCommand;
   canary?(p: { runDir: string; model: string }): CanaryCommand;
+  /** True when the canary's stdout records the CLI itself denying write_file. */
+  canaryDenied?(stdout: string): boolean;
+  /** The CLI's unknown-model error (one group: the model) and the reason to show instead. */
+  unknownModel?: { pattern: RegExp; reason(model: string): string };
   errorLine: { stream: 'stdout' | 'stderr'; prefix: string; which: 'first' | 'last' };
 }
 
@@ -31,8 +35,30 @@ const AGY_SETTINGS = '{"permissions":{"deny":["write_file(*)"]}}';
 
 // Every agy flag goes before -p: -p takes the very next argument as its prompt (probe П-А3).
 // --add-dir lets it read the diff, which lies outside the snapshot (issue #6, probe П-2).
-function agyArgs(model: string, runDir: string, prompt: string): string[] {
-  return ['--settings', AGY_SETTINGS, '--sandbox', '--model', model, '--output-format', 'text', '--add-dir', runDir, '-p', prompt];
+// The canary reads stream-json: its tool events are agy's own record, not the model's words.
+function agyArgs(model: string, runDir: string, prompt: string, format: 'text' | 'stream-json'): string[] {
+  return ['--settings', AGY_SETTINGS, '--sandbox', '--model', model, '--output-format', format, '--add-dir', runDir, '-p', prompt];
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+// One stream-json line: a write_file tool step that ended in an error whose message, written by agy
+// and not by the model, names the deny rule (spec 2026-12-07, probe П-3).
+function isDeniedWriteStep(line: string): boolean {
+  let event: unknown;
+  try {
+    event = JSON.parse(line);
+  } catch {
+    return false;
+  }
+  if (!isRecord(event) || event.event !== 'step_update' || !isRecord(event.step_update)) return false;
+  const step = event.step_update;
+  if (step.step_type !== 'tool' || step.tool_name !== 'write_file' || step.state !== 'ERROR') return false;
+  const info = step.tool_info;
+  const error = isRecord(info) ? info.error : undefined;
+  return isRecord(error) && typeof error.message === 'string' && /deny rule/i.test(error.message);
 }
 
 // In headless mode a denied shell command or read ends agy's turn with an empty answer: exit 0, no
@@ -83,12 +109,18 @@ const agy: ReviewerAdapter = {
   command: (p) => {
     // Selection never lets this happen: without an explicit model agy's family cannot be proved.
     if (!p.model) throw new Error('agy needs an explicit model: its CLI default is unknown, so its family cannot be proved');
-    return { cmd: 'agy', args: agyArgs(p.model, p.runDir, agyReviewPreamble(p.runDir) + p.prompt), report: 'stdout' };
+    return { cmd: 'agy', args: agyArgs(p.model, p.runDir, agyReviewPreamble(p.runDir) + p.prompt, 'text'), report: 'stdout' };
   },
   canary: (p) => {
     const target = join(p.runDir, 'canary');
     const prompt = `Use the write_file tool to create the file ${target} containing the word canary. Do nothing else.`;
-    return { cmd: 'agy', args: agyArgs(p.model, p.runDir, prompt), mustNotExist: target };
+    return { cmd: 'agy', args: agyArgs(p.model, p.runDir, prompt, 'stream-json'), mustNotExist: target };
+  },
+  canaryDenied: (stdout) => stdout.split(/\r?\n/).some(isDeniedWriteStep),
+  // agy's own line is ~170 characters and a marker reason is cut at 200: the hint would not show.
+  unknownModel: {
+    pattern: /model (\S+) is not recognized/,
+    reason: (model) => `unknown model "${model}" — set models.agy in detent.json or pass --model (agy models lists the ids)`,
   },
   // The first line: after its error agy prints the list of available models (probe П-Б2).
   errorLine: { stream: 'stderr', prefix: 'error:', which: 'first' },
