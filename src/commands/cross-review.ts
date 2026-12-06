@@ -111,10 +111,11 @@ export function crossReview(argv: readonly string[], io: CrossReviewIo): number 
   if (mode === 'spec') {
     // `git cat-file -e` exits non-zero when the path is not in HEAD's tree: an answer, not a failure.
     const inHead = spawnSync('git', ['cat-file', '-e', `HEAD:${specPath}`], { cwd: root, env: { ...io.env }, windowsHide: true }).status === 0;
-    // -z: entries end in NUL and paths are never quoted; each entry is `XY <path>`.
+    // -z: entries end in NUL and paths are never quoted; each entry is `XY <path>`. Literal
+    // pathspecs: a spec name may hold [ ] * ?, which git would read as a glob.
     let status: string;
     try {
-      status = gitText(root, io.env, ['status', '--porcelain', '-z', '--', specPath, ...SPEC_REVIEW_INPUTS]);
+      status = gitText(root, io.env, ['--literal-pathspecs', 'status', '--porcelain', '-z', '--', specPath, ...SPEC_REVIEW_INPUTS]);
     } catch (error) {
       return fail(EXIT.usage, markerReason(messageOf(error)));
     }

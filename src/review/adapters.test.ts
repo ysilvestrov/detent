@@ -259,6 +259,21 @@ describe('agy canaryDenied', () => {
     delete e.step_update.tool_info;
     expect(denied(withEvent(e))).toBe(false);
   });
+  test('a failed write_file step whose tool_info has no error is not a denial and does not throw', () => {
+    const e = errorEvent();
+    delete e.step_update.tool_info.error;
+    expect(denied(withEvent(e))).toBe(false);
+  });
+  test('an error message that is not a string is not a denial and does not throw', () => {
+    const e = errorEvent();
+    e.step_update.tool_info.error = { type: 'TOOL_ERROR', message: ['Matches user-configured deny rule.'] };
+    expect(denied(withEvent(e))).toBe(false);
+  });
+  test('"deny rule" is matched without regard to case', () => {
+    const e = errorEvent();
+    e.step_update.tool_info.error = { type: 'TOOL_ERROR', message: 'Permission denied for write_file(/t/run/canary). Matches user-configured DENY RULE.' };
+    expect(denied(withEvent(e))).toBe(true);
+  });
   test('CRLF line ends still count', () => {
     expect(denied(DENIED.replace(/\n/g, '\r\n'))).toBe(true);
   });
