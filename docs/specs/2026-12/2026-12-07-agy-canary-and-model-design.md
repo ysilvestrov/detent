@@ -1,7 +1,7 @@
 # Рецензент `agy` знову працює: канарка за подією інструмента, нова модель за замовчуванням
 
 Дата: 2026-12-07
-Статус: чекає на затвердження
+Статус: затверджено 2026-12-07
 Spec-review: failed (author: claude; codex: You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 12:23 AM.; agy: canary failed, review not run: invalid model selection (--model "gemini-4-argon" --effort ""): model gemini-4-argon is not recognized as a known model or custom model in settings)
 
 ## Для власника
