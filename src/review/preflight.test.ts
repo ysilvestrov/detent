@@ -35,17 +35,17 @@ describe('preflight', () => {
 });
 
 describe('specPreflight', () => {
-  test('clean tree with the spec committed passes', () => {
-    expect(specPreflight({ dirty: false, inHead: true })).toBeNull();
+  test('clean inputs with the spec committed pass', () => {
+    expect(specPreflight({ dirtyPath: null, inHead: true })).toBeNull();
   });
   test('a spec missing from HEAD is refused', () => {
-    expect(specPreflight({ dirty: false, inHead: false })).toBe('the spec is not committed at HEAD — commit it first; the review is pinned to a SHA');
+    expect(specPreflight({ dirtyPath: null, inHead: false })).toBe('the spec is not committed at HEAD — commit it first; the review is pinned to a SHA');
   });
-  test('dirty wins over a missing spec (the first thing to fix)', () => {
-    expect(specPreflight({ dirty: true, inHead: false })).toBe(DIRTY);
+  test('a dirty input is refused by name', () => {
+    expect(specPreflight({ dirtyPath: 'detent.json', inHead: true })).toBe('detent.json has uncommitted changes — commit first; the review is pinned to a SHA');
   });
-  test('dirty is refused with the spec committed', () => {
-    expect(specPreflight({ dirty: true, inHead: true })).toBe(DIRTY);
+  test('a dirty input wins over a missing spec (the first thing to fix)', () => {
+    expect(specPreflight({ dirtyPath: 'docs/specs/2026-12/x.md', inHead: false })).toBe('docs/specs/2026-12/x.md has uncommitted changes — commit first; the review is pinned to a SHA');
   });
 });
 

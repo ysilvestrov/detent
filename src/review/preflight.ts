@@ -15,8 +15,12 @@ export function preflight(s: { dirty: boolean; diffBytes: number }): string | nu
   return null;
 }
 
-export function specPreflight(s: { dirty: boolean; inHead: boolean }): string | null {
-  if (s.dirty) return DIRTY;
+// A spec reviewer reads a snapshot of the commit, so only the files the run itself reads from the
+// working tree must be clean: the spec, detent.json and the spec prompt override (spec 2026-12-07).
+export const SPEC_REVIEW_INPUTS = ['detent.json', '.detent/prompts/review-spec.md'] as const;
+
+export function specPreflight(s: { dirtyPath: string | null; inHead: boolean }): string | null {
+  if (s.dirtyPath !== null) return `${s.dirtyPath} has uncommitted changes — commit first; the review is pinned to a SHA`;
   if (!s.inHead) return 'the spec is not committed at HEAD — commit it first; the review is pinned to a SHA';
   return null;
 }

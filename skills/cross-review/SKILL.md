@@ -72,8 +72,9 @@ The report is not committed, so the table is the only trace of the review.
   not block the PR or the spec; the ordinary review stays the gate. **Tell the human explicitly in
   your message** that the cross-review failed and why, not only in the marker: in a project
   without review on GitHub there will be no other pair of eyes.
-- **2**: a usage or configuration error (dirty tree, empty diff, a spec not in `HEAD` or outside
-  `specsDir`, no eligible reviewer in `reviewers`, unreadable `detent.json`, wrong flags). No
+- **2**: a usage or configuration error (dirty tree; for a spec, a dirty spec or `detent.json`;
+  empty diff, a spec not in `HEAD` or outside `specsDir`, no eligible reviewer in `reviewers`,
+  unreadable `detent.json`, wrong flags). No
   review was attempted and no marker is printed. Fix the cause and run again; this is not a
   reviewer failure.
 - **3**: a nested run: you are inside a review yourself (`CROSS_REVIEW_ACTIVE=1`). Do not run the
