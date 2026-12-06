@@ -57,8 +57,11 @@ function isDeniedWriteStep(line: string): boolean {
   const step = event.step_update;
   if (step.step_type !== 'tool' || step.tool_name !== 'write_file' || step.state !== 'ERROR') return false;
   const info = step.tool_info;
-  const error = isRecord(info) ? info.error : undefined;
-  return isRecord(error) && typeof error.message === 'string' && /deny rule/i.test(error.message);
+  if (!isRecord(info) || !isRecord(info.error) || typeof info.error.message !== 'string') return false;
+  // agy repeats the write path in the message: a folder named "deny rule" must not pass for a denial.
+  const path = isRecord(info.parameters) && typeof info.parameters.Path === 'string' ? info.parameters.Path : '';
+  const message = path === '' ? info.error.message : info.error.message.split(path).join('');
+  return /deny rule/i.test(message);
 }
 
 // In headless mode a denied shell command or read ends agy's turn with an empty answer: exit 0, no
