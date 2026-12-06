@@ -247,8 +247,8 @@ describe('classifyCanary', () => {
   test('the refusal in the model\'s words on stdout without the step proves nothing', () => {
     expect(classifyCanary(ADAPTERS.agy, { ...clean, stdout: PROSE }, false)).toEqual({ kind: 'failed', reason: NO_STEP, timeout: false });
   });
-  test('the refusal on stderr does not count either', () => {
-    expect(classifyCanary(ADAPTERS.agy, { ...clean, stderr: PROSE }, false)).toEqual({ kind: 'failed', reason: NO_STEP, timeout: false });
+  test('the denied step on stderr does not count: only stdout carries agy\'s events', () => {
+    expect(classifyCanary(ADAPTERS.agy, { ...clean, stderr: DENIED }, false)).toEqual({ kind: 'failed', reason: NO_STEP, timeout: false });
   });
   test('an empty canary output proves nothing', () => {
     expect(classifyCanary(ADAPTERS.agy, clean, false)).toEqual({ kind: 'failed', reason: NO_STEP, timeout: false });

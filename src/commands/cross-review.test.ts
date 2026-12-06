@@ -192,6 +192,21 @@ describe('crossReview: refusals before any reviewer runs', () => {
     expect(s.called('codex')).toBe(false);
   }, E2E_TIMEOUT);
 
+  test('a spec name with brackets is matched literally: its own edit is refused', () => {
+    const s = setup(['codex']);
+    commitFile(s.repo, s.env, 'docs/specs/2026-12/v2-[draft].md', '# X\n', 'docs: spec');
+    writeFileSync(join(s.repo, 'docs', 'specs', '2026-12', 'v2-[draft].md'), '# X, edited\n');
+    expect(s.run(['--author', 'claude', '--spec', 'docs/specs/2026-12/v2-[draft].md'], { FAKE_CODEX: 'ok:0' })).toBe(2);
+    expect(s.err).toEqual(['cross-review: docs/specs/2026-12/v2-[draft].md has uncommitted changes — commit first; the review is pinned to a SHA']);
+  }, E2E_TIMEOUT);
+
+  test('a spec name with brackets is matched literally: a file its glob would match does not stop it', () => {
+    const s = setup(['codex']);
+    commitFile(s.repo, s.env, 'docs/specs/2026-12/v2-[draft].md', '# X\n', 'docs: spec');
+    writeFileSync(join(s.repo, 'docs', 'specs', '2026-12', 'v2-d.md'), '# not the spec\n');
+    expect(s.run(['--author', 'claude', '--spec', 'docs/specs/2026-12/v2-[draft].md'], { FAKE_CODEX: 'ok:0' })).toBe(0);
+  }, E2E_TIMEOUT);
+
   test('a spec path given with backslashes is checked as the normalised path', () => {
     const s = setup(['codex']);
     commitFile(s.repo, s.env, 'docs/specs/2026-12/x.md', '# X\n', 'docs: spec');
