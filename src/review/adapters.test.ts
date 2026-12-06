@@ -223,6 +223,19 @@ describe('agy canaryDenied', () => {
     e.step_update.tool_info.error = { type: 'TOOL_ERROR', message: 'disk full' };
     expect(denied(withEvent(e))).toBe(false);
   });
+  test('"deny rule" in the write path alone is not a denial', () => {
+    const e = errorEvent();
+    const path = '/t/deny rule demo/canary';
+    e.step_update.tool_info = { name: 'write_file', parameters: { Path: path }, error: { type: 'TOOL_ERROR', message: `sandbox blocked write_file "${path}"` } };
+    expect(denied(withEvent(e))).toBe(false);
+  });
+  test('a real denial under a path that says "deny rule" still counts', () => {
+    const e = errorEvent();
+    const path = '/t/deny rule demo/canary';
+    e.step_update.tool_info = { name: 'write_file', parameters: { Path: path }, error: { type: 'TOOL_ERROR',
+      message: `permission check failed for write_file "${path}": Permission denied for write_file(${path}). Matches user-configured deny rule.` } };
+    expect(denied(withEvent(e))).toBe(true);
+  });
   test('a denied step of another tool is not a write_file denial', () => {
     const e = errorEvent();
     e.step_update.tool_name = 'edit_file';
