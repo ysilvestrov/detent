@@ -1,7 +1,8 @@
 # Рецензент `agy` знову працює: канарка за подією інструмента, нова модель за замовчуванням
 
 Дата: 2026-12-07
-Статус: чернетка
+Статус: чекає на затвердження
+Spec-review: failed (author: claude; codex: You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 12:23 AM.; agy: canary failed, review not run: invalid model selection (--model "gemini-4-argon" --effort ""): model gemini-4-argon is not recognized as a known model or custom model in settings)
 
 ## Для власника
 
@@ -222,3 +223,6 @@ model in settings`, далі список моделей.
 
 | # | Перевірка | Рішення | Причина / що змінено |
 |---|---|---|---|
+
+Рев'ю не відбулося: codex на ліміті, а agy падає саме на тому, що лагодить ця спека (стара модель
+`gemini-4-argon`). Рецензент іншої родини подивиться зміну на рев'ю PR, уже з виправленим agy.
