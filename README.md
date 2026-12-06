@@ -172,7 +172,7 @@ in the file replaces the default `models` as a whole. Unknown keys are ignored; 
 | `baseBranch` | `"origin/main"` | What `cross-review` diffs against without `--base`. |
 | `tmpDir` | `"tmp"` | Where `cross-review` creates its run directories, relative to the root. Must be in `.gitignore`. |
 | `reviewers` | `["codex", "claude", "agy"]` | The reviewer chain, in order, when `--reviewer` is not given. |
-| `models` | `{ "codex": "gpt-6.1-sol", "agy": "gemini-4-argon" }` | The model pinned per reviewer. Without an entry the reviewer CLI's default applies. `agy` needs a `gemini-*` model here (or `--model`), otherwise it is left out of the chain. |
+| `models` | `{ "codex": "gpt-6.1-sol", "agy": "gemini-4-neon" }` | The model pinned per reviewer. Without an entry the reviewer CLI's default applies. `agy` needs a `gemini-*` model here (or `--model`), otherwise it is left out of the chain. A `models` in the file replaces the default whole: a project that pinned `"agy": "gemini-4-argon"` keeps it after an upgrade, and agy refuses that model since December 2026. `agy models` lists the ids it takes. |
 | `reviewContext` | none (the prompt says `none stated`) | Free text inserted as is into both review prompts after `Project context:` — the project's constraints. |
 
 Reviewer ids are `claude`, `codex` and `agy`; any other id in `reviewers` or `models` is a config
@@ -206,7 +206,7 @@ Reviewers and what keeps each read-only:
 |---|---|---|---|
 | `codex` | OpenAI | `codex exec -s read-only --ephemeral -o <report> [-m <model>] <prompt>` | the Codex sandbox |
 | `claude` | Anthropic | `claude -p --restricted --strict-mcp-config --tools Read,Grep,Glob --add-dir <runDir> [--model <m>] -- <prompt>` | a tool set without write tools |
-| `agy` | Google | `agy --settings '{"permissions":{"deny":["write_file(*)"]}}' --sandbox --model <m> --output-format text --add-dir <runDir> -p <prompt>` | a session deny rule, proved by a canary on every run |
+| `agy` | Google | `agy --settings '{"permissions":{"deny":["write_file(*)"]}}' --sandbox --model <m> --output-format text --add-dir <runDir> -p <prompt>` | a session deny rule, proved by a canary on every run (the canary runs with `--output-format stream-json`) |
 
 ### The chain
 
@@ -228,19 +228,24 @@ in. With `--reviewer` the chain is that one reviewer, with no fallback.
 too; neither `--sandbox` nor `--mode plan` stops it. Only the session rule `write_file(*)` does,
 and it blocks `edit_file` as well. A rule with a wrong syntax is ignored silently, so before each
 review the CLI runs a canary: `agy`, with the same settings and model, is asked to write
-`<runDir>/canary`. The canary passes only when no file appears, `agy` exits 0 and its output
-contains `deny rule` (agy 1.4.12 prints `… Matches user-configured deny rule.`). Otherwise `agy`
-does not review, and the reason is in the marker, in `failed (…)` or in the fallback tail:
+`<runDir>/canary`, with `--output-format stream-json`. The canary passes only when no file appears,
+`agy` exits 0 and its output holds agy's own record of the denied step: a `write_file` tool step
+in state `ERROR` whose error message contains `deny rule` (agy 1.5.25: `… Permission denied for
+write_file(…). Matches user-configured deny rule.`). What the model writes about the refusal does
+not count: its wording changes from run to run, and a model that never called `write_file` could
+write it too. Otherwise `agy` does not review, and the reason is in the marker, in `failed (…)` or in the fallback tail:
 
 ```
-Cross-review: failed (author: claude; codex: not installed; agy: canary failed, review not run: no "deny rule" in its output)
-Cross-review: codex/gpt-6.1-sol @ abc1234 (author: claude) — 2 findings: <f> fixed, <r> rejected (fallback: agy — canary failed, review not run: no "deny rule" in its output)
+Cross-review: failed (author: claude; codex: not installed; agy: canary failed, review not run: no denied write_file step in its output)
+Cross-review: codex/gpt-6.1-sol @ abc1234 (author: claude) — 2 findings: <f> fixed, <r> rejected (fallback: agy — canary failed, review not run: no denied write_file step in its output)
 ```
 
 (The second line is from a config whose `reviewers` puts `agy` before `codex`.)
 
 Other canary details: `deny rule ineffective (canary file was written)`, `timeout after 15 min`
-(stops the chain), `did not run to completion: …`, agy's own error line, `exited with code <n>`.
+(stops the chain), `did not run to completion: …`, agy's own error line, `exited with code <n>`, and for a model agy
+does not know `unknown model "<m>" — set models.agy in detent.json or pass --model (agy models lists
+the ids)`.
 The canary costs one extra model call per run. **MCP servers you connect to `agy` are not covered
 by the rule**: a reviewer can call their tools.
 

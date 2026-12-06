@@ -40,7 +40,7 @@ export const DEFAULT_CONFIG: Readonly<Config> = Object.freeze({
   baseBranch: 'origin/main',
   tmpDir: 'tmp',
   reviewers: Object.freeze(['codex', 'claude', 'agy']) as ReviewerId[],
-  models: Object.freeze({ codex: 'gpt-6.1-sol', agy: 'gemini-4-argon' }),
+  models: Object.freeze({ codex: 'gpt-6.1-sol', agy: 'gemini-4-neon' }),
 });
 
 const STRING_KEYS = ['language', 'specFile', 'specsDir', 'plansDir', 'gate', 'baseBranch', 'tmpDir'] as const;

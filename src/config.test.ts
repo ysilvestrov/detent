@@ -10,7 +10,7 @@ const DEFAULTS = {
   baseBranch: 'origin/main',
   tmpDir: 'tmp',
   reviewers: ['codex', 'claude', 'agy'],
-  models: { codex: 'gpt-6.1-sol', agy: 'gemini-4-argon' },
+  models: { codex: 'gpt-6.1-sol', agy: 'gemini-4-neon' },
 };
 
 describe('DEFAULT_CONFIG', () => {
@@ -50,7 +50,7 @@ describe('parseConfig — shallow merge', () => {
       ok: true,
       config: {
         language: 'en', specFile: 'S.md', specsDir: 'specs', plansDir: 'plans', gate: 'make', baseBranch: 'main', tmpDir: '.t',
-        reviewers: ['codex', 'claude', 'agy'], models: { codex: 'gpt-6.1-sol', agy: 'gemini-4-argon' },
+        reviewers: ['codex', 'claude', 'agy'], models: { codex: 'gpt-6.1-sol', agy: 'gemini-4-neon' },
       },
     });
   });

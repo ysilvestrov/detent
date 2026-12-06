@@ -46,6 +46,9 @@ npx -y @ysilvestrov/detent cross-review --author <id> --spec <file>  # a committ
   `Spec marker: `.
 <!-- detent:run review end -->
 
+If `agy` fails with `unknown model "<m>"`, its pinned model is gone: set `models.agy` in
+`detent.json` (`agy models` lists the ids it takes) and run again, still with `--author` only.
+
 ## Triage
 
 Read the report. Handle each finding as a review comment: fix it, or reject it with a reason.
