@@ -192,7 +192,9 @@ npx -y @ysilvestrov/detent cross-review --author claude|codex|agy [--reviewer <i
   `baseBranch`. With `--spec` it reviews one committed spec under `<specsDir>/<YYYY-MM>/`.
   `--spec` with `--base` is a usage error, and so is `--model` without `--reviewer`.
 - It refuses a dirty working tree, an empty diff and a spec not committed at `HEAD`: the review is
-  pinned to a SHA, and the reviewer works in a snapshot worktree of exactly that SHA.
+  pinned to a SHA, and the reviewer works in a snapshot worktree of exactly that SHA. A spec review
+  refuses only uncommitted changes to what it reads from the working tree: the spec itself,
+  `detent.json` and `.detent/prompts/review-spec.md`; other dirty files do not stop it.
 - The prompts come from the package's `prompts/`. A project may override them with
   `.detent/prompts/review-diff.md` and `.detent/prompts/review-spec.md`; an unknown placeholder is
   a usage error.

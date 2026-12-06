@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { parseConfig } from '../config.js';
 import { parseCrossReviewArgs } from '../review/args.js';
 import { selectChain } from '../review/select.js';
-import { isNestedRun, normalizeSpecPath, preflight, specPathError, specPreflight } from '../review/preflight.js';
+import { SPEC_REVIEW_INPUTS, isNestedRun, normalizeSpecPath, preflight, specPathError, specPreflight } from '../review/preflight.js';
 import { failedBody, markerLine, markerReason, renderPrompt, successBody, type Mode } from '../review/protocol.js';
 import { runAttempt, runChain, type AttemptContext } from '../review/cli-runner.js';
 
@@ -111,7 +111,15 @@ export function crossReview(argv: readonly string[], io: CrossReviewIo): number 
   if (mode === 'spec') {
     // `git cat-file -e` exits non-zero when the path is not in HEAD's tree: an answer, not a failure.
     const inHead = spawnSync('git', ['cat-file', '-e', `HEAD:${specPath}`], { cwd: root, env: { ...io.env }, windowsHide: true }).status === 0;
-    refusal = specPreflight({ dirty, inHead });
+    // -z: entries end in NUL and paths are never quoted; each entry is `XY <path>`.
+    let status: string;
+    try {
+      status = gitText(root, io.env, ['status', '--porcelain', '-z', '--', specPath, ...SPEC_REVIEW_INPUTS]);
+    } catch (error) {
+      return fail(EXIT.usage, markerReason(messageOf(error)));
+    }
+    const first = status.split('\0')[0] ?? '';
+    refusal = specPreflight({ dirtyPath: first === '' ? null : first.slice(3), inHead });
   } else {
     try {
       diff = gitText(root, io.env, ['diff', `${base}...${sha}`]);

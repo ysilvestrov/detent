@@ -174,6 +174,50 @@ describe('crossReview: refusals before any reviewer runs', () => {
     expect(s.err).toEqual(['cross-review: --spec must name a .md file under docs/specs/<YYYY-MM>/, got "notes/x.md"']);
   }, E2E_TIMEOUT);
 
+  test('a spec review runs with other files dirty: the reviewer reads the commit, not them', () => {
+    const s = setup(['codex']);
+    commitFile(s.repo, s.env, 'docs/specs/2026-12/x.md', '# X\n', 'docs: spec');
+    writeFileSync(join(s.repo, 'src', 'math.js'), 'export const sub = (a, b) => a - b;\n');
+    writeFileSync(join(s.repo, 'scratch.txt'), 'x\n');
+    expect(s.run(['--author', 'claude', '--spec', 'docs/specs/2026-12/x.md'], { FAKE_CODEX: 'ok:0' })).toBe(0);
+    expect(s.out).toEqual([`Spec marker: Spec-review: codex/gpt-6.1-sol @ ${s.sha7()} (author: claude) — 0 findings: <f> fixed, <r> rejected`]);
+  }, E2E_TIMEOUT);
+
+  test('a spec with uncommitted changes is refused with 2, by name', () => {
+    const s = setup(['codex']);
+    commitFile(s.repo, s.env, 'docs/specs/2026-12/x.md', '# X\n', 'docs: spec');
+    writeFileSync(join(s.repo, 'docs', 'specs', '2026-12', 'x.md'), '# X, edited\n');
+    expect(s.run(['--author', 'claude', '--spec', 'docs/specs/2026-12/x.md'], { FAKE_CODEX: 'ok:0' })).toBe(2);
+    expect(s.err).toEqual(['cross-review: docs/specs/2026-12/x.md has uncommitted changes — commit first; the review is pinned to a SHA']);
+    expect(s.called('codex')).toBe(false);
+  }, E2E_TIMEOUT);
+
+  test('a spec path given with backslashes is checked as the normalised path', () => {
+    const s = setup(['codex']);
+    commitFile(s.repo, s.env, 'docs/specs/2026-12/x.md', '# X\n', 'docs: spec');
+    writeFileSync(join(s.repo, 'docs', 'specs', '2026-12', 'x.md'), '# X, edited\n');
+    expect(s.run(['--author', 'claude', '--spec', 'docs\\specs\\2026-12\\x.md'], { FAKE_CODEX: 'ok:0' })).toBe(2);
+    expect(s.err).toEqual(['cross-review: docs/specs/2026-12/x.md has uncommitted changes — commit first; the review is pinned to a SHA']);
+  }, E2E_TIMEOUT);
+
+  test('a spec review with a changed detent.json is refused with 2: the review would use it', () => {
+    const s = setup(['codex']);
+    commitFile(s.repo, s.env, 'detent.json', '{}\n', 'chore: config');
+    commitFile(s.repo, s.env, 'docs/specs/2026-12/x.md', '# X\n', 'docs: spec');
+    writeFileSync(join(s.repo, 'detent.json'), '{ "reviewContext": "uncommitted" }\n');
+    expect(s.run(['--author', 'claude', '--spec', 'docs/specs/2026-12/x.md'], { FAKE_CODEX: 'ok:0' })).toBe(2);
+    expect(s.err).toEqual(['cross-review: detent.json has uncommitted changes — commit first; the review is pinned to a SHA']);
+  }, E2E_TIMEOUT);
+
+  test('a spec review with an untracked spec prompt override is refused with 2: the review would use it', () => {
+    const s = setup(['codex']);
+    commitFile(s.repo, s.env, 'docs/specs/2026-12/x.md', '# X\n', 'docs: spec');
+    mkdirSync(join(s.repo, '.detent', 'prompts'), { recursive: true });
+    writeFileSync(join(s.repo, '.detent', 'prompts', 'review-spec.md'), 'Review {{specPath}}.\n');
+    expect(s.run(['--author', 'claude', '--spec', 'docs/specs/2026-12/x.md'], { FAKE_CODEX: 'ok:0' })).toBe(2);
+    expect(s.err).toEqual(['cross-review: .detent/prompts/review-spec.md has uncommitted changes — commit first; the review is pinned to a SHA']);
+  }, E2E_TIMEOUT);
+
   test('a spec that is not in HEAD is refused with 2', () => {
     const s = setup(['codex']);
     expect(s.run(['--author', 'claude', '--spec', 'docs/specs/2026-11/missing.md'], { FAKE_CODEX: 'ok:0' })).toBe(2);
