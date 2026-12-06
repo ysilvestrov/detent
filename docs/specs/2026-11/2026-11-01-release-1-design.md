@@ -11,7 +11,8 @@ Spec-review: codex/gpt-6.1-sol @ ffbe2a2 — 7 findings: 7 fixed, 0 rejected
 формат маркера з автором, запуск npm-шимів `.cmd` на Windows (П-Д). Рішення власника, статус
 лишається «затверджено».
 Поправка власника (2026-11-01, з cross-review PR #1): канарка `agy` вимагає у виводі підрядок
-`deny rule`, а її збій видно в маркері як `canary failed, review not run: …`.
+`deny rule`, а її збій видно в маркері як `canary failed, review not run: …`. Змінено 2026-12-07: див. `docs/specs/2026-12/2026-12-07-agy-canary-and-model-design.md` (канарка шукає подію
+інструмента `write_file`, а не текст моделі).
 Поправка власника (2026-11-01, дірки, знайдені при плануванні обв'язки): файл без запису в
 маніфесті й виявлення Superpowers окремо для кожної цілі («Установка»).
 
@@ -233,6 +234,9 @@ detent/
   "models": { "codex": "gpt-6.1-sol", "agy": "gemini-4-argon" }
 }
 ```
+
+Змінено 2026-12-07: типова модель `agy` — `gemini-4-neon`, бо `gemini-4-argon` agy більше не
+приймає; див. `docs/specs/2026-12/2026-12-07-agy-canary-and-model-design.md`.
 
 - `language` задає мову артефактів: спек, планів, маркерів і секції «Для власника». Скіли
   написані англійською й велять писати артефакти мовою з конфігу (питання 1).
@@ -482,6 +486,9 @@ interface ReviewerAdapter {
   `deny rule ineffective (canary file was written)`, `no "deny rule" in its output`,
   `timeout after 15 min` (зупиняє ланцюжок, як і будь-який таймаут), `did not run to completion: <x>`,
   рядок помилки `agy` або `exited with code <n>`.
+  Змінено 2026-12-07: див. `docs/specs/2026-12/2026-12-07-agy-canary-and-model-design.md`: канарка йде з `--output-format stream-json`
+  і пройдена лише за подією кроку `write_file` у стані `ERROR` з `deny rule` у повідомленні agy;
+  деталь `no "deny rule" in its output` стала `no denied write_file step in its output`.
 - `--mode plan` не годиться: він теж пише поза репо (П-А8), а ще кладе артефакт плану в
   `~/.gemini/antigravity-cli/brain/` (П-А5).
 

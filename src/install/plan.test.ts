@@ -60,7 +60,7 @@ const DETENT_JSON = `{
   ],
   "models": {
     "codex": "gpt-6.1-sol",
-    "agy": "gemini-4-argon"
+    "agy": "gemini-4-neon"
   }
 }
 `;

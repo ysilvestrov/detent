@@ -85,7 +85,7 @@ describe('crossReview: a review that runs', () => {
     const s = setup(['agy']);
     expect(s.run(['--author', 'claude', '--base', 'main'], { FAKE_AGY: 'ok:1' })).toBe(0);
     expect(s.out).toEqual([
-      `PR marker: Cross-review: agy/gemini-4-argon @ ${s.sha7()} (author: claude) — 1 findings: <f> fixed, <r> rejected (fallback: codex — not installed)`,
+      `PR marker: Cross-review: agy/gemini-4-neon @ ${s.sha7()} (author: claude) — 1 findings: <f> fixed, <r> rejected (fallback: codex — not installed)`,
     ]);
     expect(s.calls('agy').map((c) => c.kind)).toEqual(['canary', 'review']);
     expect(s.worktrees()).toEqual([`worktree ${s.toplevel}`]);
