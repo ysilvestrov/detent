@@ -255,7 +255,33 @@ describe('serveMcp', () => {
     input.end();
     await done;
     const messages = response.trim().split('\n').map((line) => JSON.parse(line));
-    expect(messages[1].result.structuredContent).toMatchObject({ status: 'completed', authorDeclared: 'agy', marker: 'Cross-review: claude/claude-haiku-5-5 @ ddddddd (author: agy) — 0 findings: <f> fixed, <r> rejected', commits: { base: 'b'.repeat(40), head: 'd'.repeat(40), mergeBase: 'c'.repeat(40) }, inputSha256: 'e'.repeat(64) });
+    expect(messages[1].result.structuredContent).toMatchObject({ status: 'completed', authorDeclared: 'agy', marker: 'Cross-review: claude/claude-haiku-5-5 @ ddddddd (author: agy) — 0 findings: <f> fixed, <r> rejected', diffOnly: 0, commits: { base: 'b'.repeat(40), head: 'd'.repeat(40), mergeBase: 'c'.repeat(40) }, inputSha256: 'e'.repeat(64) });
+  });
+
+  test('counts diff-only coverage in the code receipt and its PR marker', async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let response = '';
+    output.on('data', (chunk) => { response += chunk.toString(); });
+    const root = repo();
+    const coverage = [
+      { path: 'src/a.ts', status: 'included', role: 'changed head blob' },
+      { path: 'src/big.json', status: 'diff-only', role: 'changed head blob' },
+      { path: 'old.txt', status: 'diff-only', role: 'deleted path' },
+    ];
+    const done = serveMcp({ registrationPath: 'registration', cwd: root, identity: { version: '1.0.0', digest: 'a'.repeat(64) }, neutralCwd: neutral(), input, output }, {
+      readAdmission: () => admitted(root) as never,
+      prepareReview: () => ({ mode: 'diff', author: 'agy', commits: { head: 'd'.repeat(40), base: 'b'.repeat(40), mergeBase: 'c'.repeat(40) }, coverage, text: 'code payload', inputSha256: 'e'.repeat(64) }) as never,
+      runClaudeReview: async () => ({ report: 'No findings\nCROSS-REVIEW-RESULT: 0 findings', findings: 0, model: 'claude-haiku-5-5', tools: [], mcpServers: [], toolUseCount: 0 }),
+    });
+    input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05' } })}\n`);
+    input.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+    input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'cross_review', arguments: { author: 'agy', kind: 'code', base: 'main', head: 'HEAD' } } })}\n`);
+    await waitForMessages(() => response, 2);
+    input.end();
+    await done;
+    const messages = response.trim().split('\n').map((line) => JSON.parse(line));
+    expect(messages[1].result.structuredContent).toMatchObject({ status: 'completed', marker: 'Cross-review: claude/claude-haiku-5-5 @ ddddddd (author: agy) — 0 findings: <f> fixed, <r> rejected (diff-only: 2)', diffOnly: 2, coverage });
   });
 
   test('rereads disabled admission before preparing a review and ignores call notifications', async () => {

@@ -37,8 +37,11 @@ export interface ReviewerFailure { reviewer: string; reason: string }
 // the marker format is fixed by the spec. A model not given explicitly is `default`.
 export function successBody(p: {
   reviewer: string; model?: string; sha7: string; author: string; findings: number; fallbacks: ReviewerFailure[];
+  /** Files the reviewer saw only as diff hunks (MCP review); shown only when above zero. */
+  diffOnly?: number;
 }): string {
-  const head = `${p.reviewer}/${p.model || 'default'} @ ${p.sha7} (author: ${p.author}) — ${p.findings} findings: <f> fixed, <r> rejected`;
+  const partial = p.diffOnly !== undefined && p.diffOnly > 0 ? ` (diff-only: ${p.diffOnly})` : '';
+  const head = `${p.reviewer}/${p.model || 'default'} @ ${p.sha7} (author: ${p.author}) — ${p.findings} findings: <f> fixed, <r> rejected${partial}`;
   if (p.fallbacks.length === 0) return head;
   const tail = p.fallbacks.map((f) => `${f.reviewer} — ${markerReason(f.reason)}`).join('; ');
   return `${head} (fallback: ${tail})`;

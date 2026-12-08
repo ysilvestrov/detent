@@ -179,13 +179,14 @@ export async function serveMcp(options: McpServerOptions, io: McpServerIO = {}):
         if (controller.signal.aborted) throw new Error('review cancelled');
         const verdict = classifyResult(result.report);
         if (verdict.kind !== 'ok' || verdict.findings !== result.findings || result.tools.length !== 0 || result.mcpServers.length !== 0 || result.toolUseCount !== 0) throw new Error('reviewer returned an invalid or non-text-only result');
-        const body = successBody({ reviewer: 'claude', model: result.model, sha7: prepared.commits.head.slice(0, 7), author: request.author, findings: result.findings, fallbacks: [] });
+        const diffOnly = prepared.coverage.filter((item) => item.status === 'diff-only').length;
+        const body = successBody({ reviewer: 'claude', model: result.model, sha7: prepared.commits.head.slice(0, 7), author: request.author, findings: result.findings, fallbacks: [], diffOnly });
         const prefix = prepared.mode === 'spec' ? 'Spec marker: ' : 'PR marker: ';
         const marker = markerLine(prepared.mode, body).slice(prefix.length);
         const receipt = {
           status: 'completed', report: result.report, findings: result.findings, marker, authorDeclared: request.author,
           reviewer: { id: 'claude', model: result.model, family: ADAPTERS.claude.family }, commits: prepared.commits,
-          coverage: prepared.coverage, inputSha256: prepared.inputSha256, effectiveRoot: current.root,
+          coverage: prepared.coverage, diffOnly, inputSha256: prepared.inputSha256, effectiveRoot: current.root,
           projectId: current.registration.projectId, revision: current.registration.revision,
           runtimeIdentity: options.identity,
           noTools: { tools: result.tools, mcpServers: result.mcpServers, toolUseCount: result.toolUseCount },
