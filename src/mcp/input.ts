@@ -205,6 +205,10 @@ async function tree(root: string, exe: string, commit: string, options: GitReadO
 }
 /** Reads a whole blob and checks it is reviewable text. Not charged to the payload budget. */
 async function blob(root: string, exe: string, entry: TreeEntry, options: GitReadOptions, cache?: Map<string, string>): Promise<string> {
+  // The cache is keyed by content, so the per-entry mode check runs before it.
+  if (entry.mode === '120000' || entry.type !== 'blob') {
+    throw new Error(`unsupported symlink or submodule: ${entry.path}`);
+  }
   const cached = cache?.get(entry.oid);
   if (cached !== undefined) return cached;
   const text = await readBlob(root, exe, entry, options);
@@ -212,9 +216,6 @@ async function blob(root: string, exe: string, entry: TreeEntry, options: GitRea
   return text;
 }
 async function readBlob(root: string, exe: string, entry: TreeEntry, options: GitReadOptions): Promise<string> {
-  if (entry.mode === '120000' || entry.type !== 'blob') {
-    throw new Error(`unsupported symlink or submodule: ${entry.path}`);
-  }
   if (entry.size === undefined || entry.size > VERIFY_MAX_BYTES) {
     throw new Error(`blob too large to verify: ${entry.path} (${entry.size ?? 'unknown'} bytes)`);
   }
