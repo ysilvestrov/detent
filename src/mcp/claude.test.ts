@@ -213,7 +213,7 @@ describe('runClaudeReview', () => {
       .rejects.toMatchObject({ name: 'ClaudeReportValidationError', message: 'Claude report lacks included evidence for verified check: implementation.' });
     await expect(run({ ...options, mode: 'diff', coverage }, { spawn: fakeProcess(stream(init, success(report('verified | evidence: ["src/small.ts","gone.ts"]')))).spawn }))
       .rejects.toMatchObject({ name: 'ClaudeReportValidationError', message: 'Claude report lacks included evidence for verified check: implementation.' });
-    const diffOnlyRole = coverage.map((item) => item.path === 'src/small.ts' ? { ...item, role: 'project guidance' } : item);
+    const diffOnlyRole = [coverage[0]!, { path: 'src/small.ts', status: 'included' as const, role: 'project guidance' }, coverage[2]!];
     await expect(run({ ...options, mode: 'diff', coverage: diffOnlyRole }, { spawn: fakeProcess(stream(init, success(mixed))).spawn }))
       .rejects.toMatchObject({ name: 'ClaudeReportValidationError', message: 'Claude report lacks implementation evidence.' });
   });

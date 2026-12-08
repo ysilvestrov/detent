@@ -199,7 +199,7 @@ describe('prepareReview', () => {
     r.put('a.txt', `${lines('A', 6900)}new\n`); r.put('b.txt', lines('B', 3400));
     const head = r.commit('shrinking text');
     const result = await prepareReview(r.root, git, parseReviewRequest({ author: 'codex', kind: 'code', base, head }));
-    expect(result.text).toContain(`-${'B'.repeat(99)}`);
+    expect(result.text.match(/^-B{99}$/gm)).toHaveLength(200);
     expect(result.text).not.toContain('Binary files');
     expect(result.coverage).toEqual(expect.arrayContaining([
       { path: 'b.txt', status: 'included', role: 'changed head blob' },
@@ -325,10 +325,11 @@ describe('prepareReview payload budget', () => {
   test('puts small changed files in full and leaves the larger ones diff-only, smallest first', async () => {
     const r = repo();
     for (let i = 0; i < 10; i++) r.put(`small/f${i}.txt`, text(20_000, `small${i}`));
-    r.put('big/a.txt', text(470_000, 'biga')); r.put('big/b.txt', text(450_000, 'bigb')); r.put('big/c.txt', text(460_000, 'bigc'));
+    const bigs = [['big/a.txt', 470_000], ['big/b.txt', 450_000], ['big/c.txt', 460_000]] as const;
+    for (const [path, size] of bigs) r.put(path, text(size, path));
     const base = r.commit('base');
     for (let i = 0; i < 10; i++) r.put(`small/f${i}.txt`, `${text(20_000, `small${i}`)}changed ${i}\n`);
-    for (const name of ['a', 'b', 'c']) r.put(`big/${name}.txt`, `${text(name === 'a' ? 470_000 : name === 'b' ? 450_000 : 460_000, `big${name}`)}changed ${name}\n`);
+    for (const [path, size] of bigs) r.put(path, `${text(size, path)}changed\n`);
     const head = r.commit('head');
     const result = await code(r, base, head);
     expect(statusOf(result.coverage)).toEqual({
