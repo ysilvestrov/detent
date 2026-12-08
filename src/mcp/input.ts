@@ -63,6 +63,8 @@ class Payload {
   bytes = 0;
   private readonly emitted = new Map<string, string>();
   private readonly covered = new Set<string>();
+  /** Verified blob texts by oid, so a blob is read and checked once per review. */
+  readonly verified = new Map<string, string>();
   emittedText(path: string, oid: string): string | undefined { return this.emitted.get(`${path}\0${oid}`); }
   remember(path: string, oid: string, text: string): void { this.emitted.set(`${path}\0${oid}`, text); }
   cover(coverage: ReviewCoverage[], path: string, status: ReviewCoverage['status'], role: string): void {
@@ -202,7 +204,14 @@ async function tree(root: string, exe: string, commit: string, options: GitReadO
   return result;
 }
 /** Reads a whole blob and checks it is reviewable text. Not charged to the payload budget. */
-async function blob(root: string, exe: string, entry: TreeEntry, options: GitReadOptions): Promise<string> {
+async function blob(root: string, exe: string, entry: TreeEntry, options: GitReadOptions, cache?: Map<string, string>): Promise<string> {
+  const cached = cache?.get(entry.oid);
+  if (cached !== undefined) return cached;
+  const text = await readBlob(root, exe, entry, options);
+  cache?.set(entry.oid, text);
+  return text;
+}
+async function readBlob(root: string, exe: string, entry: TreeEntry, options: GitReadOptions): Promise<string> {
   if (entry.mode === '120000' || entry.type !== 'blob') {
     throw new Error(`unsupported symlink or submodule: ${entry.path}`);
   }
@@ -258,7 +267,7 @@ async function appendCoverage(
     return;
   }
   const alreadyEmitted = payload.emittedText(path, entry.oid);
-  const text = alreadyEmitted ?? await blob(root, exe, entry, options);
+  const text = alreadyEmitted ?? await blob(root, exe, entry, options, payload.verified);
   payload.cover(coverage, path, 'included', role);
   if (alreadyEmitted === undefined) {
     payload.add(`${path} [${role}]`, `\n===== ${role}: ${path} (untrusted committed data) =====\n${text}`);
@@ -334,23 +343,23 @@ export async function prepareReview(root: string, gitExecutable: string, request
       const path = change.paths[0] as string;
       const entry = baseTree.get(path);
       if (!entry) throw new Error(`deleted path missing from merge base: ${path}`);
-      candidates.push(candidate(path, 'deleted path', entry, await blob(root, gitExecutable, entry, options), `\n===== deleted committed content: ${path} (untrusted Git data) =====\n`));
+      candidates.push(candidate(path, 'deleted path', entry, await blob(root, gitExecutable, entry, options, payload.verified), `\n===== deleted committed content: ${path} (untrusted Git data) =====\n`));
       continue;
     }
     if (change.status.startsWith('R') || change.status.startsWith('C')) {
       const [oldPath, newPath] = change.paths as [string, string];
       const oldEntry = baseTree.get(oldPath);
       if (!oldEntry) throw new Error(`rename source missing from merge base: ${oldPath}`);
-      candidates.push(candidate(oldPath, 'rename source', oldEntry, await blob(root, gitExecutable, oldEntry, options), `\n===== renamed source content: ${oldPath} (untrusted Git data) =====\n`));
+      candidates.push(candidate(oldPath, 'rename source', oldEntry, await blob(root, gitExecutable, oldEntry, options, payload.verified), `\n===== renamed source content: ${oldPath} (untrusted Git data) =====\n`));
       const newEntry = headEntry(newPath);
-      candidates.push({ ...candidate(newPath, 'renamed head blob', newEntry, await blob(root, gitExecutable, newEntry, options)), widePaths: [oldPath, newPath] });
+      candidates.push({ ...candidate(newPath, 'renamed head blob', newEntry, await blob(root, gitExecutable, newEntry, options, payload.verified)), widePaths: [oldPath, newPath] });
       continue;
     }
     const path = change.paths[0] as string;
     const baseEntry = baseTree.get(path);
-    if (baseEntry) await blob(root, gitExecutable, baseEntry, options);
+    if (baseEntry) await blob(root, gitExecutable, baseEntry, options, payload.verified);
     const entry = headEntry(path);
-    candidates.push({ ...candidate(path, 'changed head blob', entry, await blob(root, gitExecutable, entry, options)), widePaths: [path] });
+    candidates.push({ ...candidate(path, 'changed head blob', entry, await blob(root, gitExecutable, entry, options, payload.verified)), widePaths: [path] });
   }
   const fixed = [['AGENTS.md', 'project guidance'], ['CLAUDE.md', 'project guidance'], ['package.json', 'package manifest'], ['detent.json', 'project config'], ['constitution/constitution.md', 'constitution'], ['.detent/prompts/review-diff.md', 'review guidance']] as const;
   for (const [p, role] of fixed) await appendCoverage(root, gitExecutable, headTree, coverage, payload, p, role, false, options);
