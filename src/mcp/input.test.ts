@@ -98,8 +98,8 @@ describe('prepareReview', () => {
       { path: 'AGENTS.md', status: 'included', role: 'project guidance' },
       { path: 'AGENTS.md', status: 'included', role: 'explicit context' },
     ]));
-    expect(result.text.split('===== changed head blob: AGENTS.md').length - 1).toBe(1);
-    expect(result.text).not.toContain('===== project guidance: AGENTS.md');
+    expect(result.text.split('===== project guidance: AGENTS.md').length - 1).toBe(1);
+    expect(result.text).not.toContain('===== changed head blob: AGENTS.md');
     expect(Buffer.byteLength(result.text, 'utf8')).toBeLessThan(1024 * 1024);
   });
 
@@ -190,7 +190,7 @@ describe('prepareReview', () => {
     expect(Buffer.byteLength(result.text, 'utf8')).toBeLessThan(1024 * 1024);
   });
 
-  test('rejects the full text patch when an attribute would otherwise hide over-budget removed lines', async () => {
+  test('keeps the full text patch when an attribute would otherwise hide removed lines of a diff-only neighbour', async () => {
     const r = repo();
     const lines = (character: string, count: number) => `${`${character.repeat(99)}\n`.repeat(count)}`;
     r.put('.gitattributes', 'b.txt -diff\n');
@@ -198,7 +198,13 @@ describe('prepareReview', () => {
     const base = r.commit('large base');
     r.put('a.txt', `${lines('A', 6900)}new\n`); r.put('b.txt', lines('B', 3400));
     const head = r.commit('shrinking text');
-    await expect(prepareReview(r.root, git, parseReviewRequest({ author: 'codex', kind: 'code', base, head }))).rejects.toThrow('review payload exceeds 1 MiB');
+    const result = await prepareReview(r.root, git, parseReviewRequest({ author: 'codex', kind: 'code', base, head }));
+    expect(result.text).toContain(`-${'B'.repeat(99)}`);
+    expect(result.text).not.toContain('Binary files');
+    expect(result.coverage).toEqual(expect.arrayContaining([
+      { path: 'b.txt', status: 'included', role: 'changed head blob' },
+      { path: 'a.txt', status: 'diff-only', role: 'changed head blob' },
+    ]));
   });
 
   test('bounds cumulative full head blobs when diffs are small', async () => {
@@ -306,5 +312,137 @@ describe('prepareReview', () => {
   test('rejects flat spec.md even when it is committed', async () => {
     const r = repo(); r.put('spec.md', 'probe fixture'); const revision = r.commit('probe');
     await expect(prepareReview(r.root, git, parseReviewRequest({ author: 'codex', kind: 'spec', path: 'spec.md', revision }))).rejects.toThrow(/specsDir|\.md file/i);
+  });
+});
+
+describe('prepareReview payload budget', () => {
+  const code = (r: ReturnType<typeof repo>, base: string, head: string, contextPaths?: string[]) =>
+    prepareReview(r.root, git, parseReviewRequest(contextPaths === undefined ? { author: 'codex', kind: 'code', base, head } : { author: 'codex', kind: 'code', base, head, contextPaths }));
+  const text = (bytes: number, seed: string) => `${seed} ${'x'.repeat(98 - seed.length)}\n`.repeat(Math.ceil(bytes / 100)).slice(0, bytes);
+  const statusOf = (coverage: { path: string; status: string; role: string }[]) =>
+    Object.fromEntries(coverage.filter((item) => item.role === 'changed head blob').map((item) => [item.path, item.status]));
+
+  test('puts small changed files in full and leaves the larger ones diff-only, smallest first', async () => {
+    const r = repo();
+    for (let i = 0; i < 10; i++) r.put(`small/f${i}.txt`, text(20_000, `small${i}`));
+    r.put('big/a.txt', text(470_000, 'biga')); r.put('big/b.txt', text(450_000, 'bigb')); r.put('big/c.txt', text(460_000, 'bigc'));
+    const base = r.commit('base');
+    for (let i = 0; i < 10; i++) r.put(`small/f${i}.txt`, `${text(20_000, `small${i}`)}changed ${i}\n`);
+    for (const name of ['a', 'b', 'c']) r.put(`big/${name}.txt`, `${text(name === 'a' ? 470_000 : name === 'b' ? 450_000 : 460_000, `big${name}`)}changed ${name}\n`);
+    const head = r.commit('head');
+    const result = await code(r, base, head);
+    expect(statusOf(result.coverage)).toEqual({
+      'small/f0.txt': 'included', 'small/f1.txt': 'included', 'small/f2.txt': 'included', 'small/f3.txt': 'included', 'small/f4.txt': 'included',
+      'small/f5.txt': 'included', 'small/f6.txt': 'included', 'small/f7.txt': 'included', 'small/f8.txt': 'included', 'small/f9.txt': 'included',
+      'big/b.txt': 'included', 'big/c.txt': 'diff-only', 'big/a.txt': 'diff-only',
+    });
+    expect(result.text).toContain('===== wider diff context (-U40, diff-only file): big/a.txt (untrusted Git data) =====');
+    expect(result.text).toContain('===== wider diff context (-U40, diff-only file): big/c.txt (untrusted Git data) =====');
+    expect(result.text).not.toContain('===== changed head blob: big/a.txt');
+    expect(Buffer.byteLength(result.text, 'utf8')).toBeLessThanOrEqual(1024 * 1024);
+  });
+
+  test('gives the same payload for the same input and breaks size ties by path', async () => {
+    const r = repo();
+    r.put('b.txt', text(600_000, 'b')); r.put('a.txt', text(600_000, 'a'));
+    const base = r.commit('base');
+    r.put('b.txt', `${text(600_000, 'b').slice(0, -6)}bbbbb\n`); r.put('a.txt', `${text(600_000, 'a').slice(0, -6)}aaaaa\n`);
+    const head = r.commit('head');
+    const first = await code(r, base, head);
+    const second = await code(r, base, head);
+    expect(second.inputSha256).toBe(first.inputSha256);
+    expect(statusOf(first.coverage)).toEqual({ 'a.txt': 'included', 'b.txt': 'diff-only' });
+  });
+
+  test('names the three largest parts when the required part alone exceeds the limit', async () => {
+    const r = repo();
+    r.put('context.txt', 'c'.repeat(1_100_000)); r.put('AGENTS.md', 'g'.repeat(2_000)); r.put('a.txt', 'old\n');
+    const base = r.commit('base');
+    r.put('a.txt', 'new\n');
+    const head = r.commit('head');
+    await expect(code(r, base, head, ['context.txt'])).rejects.toThrow(
+      'review payload exceeds 1 MiB: required part is 1102973 bytes; largest: context.txt [explicit context] (1100070), AGENTS.md [project guidance] (2068), committed diff (205)',
+    );
+  });
+
+  test('fits a required part that, with the full manifest section, is exactly the limit', async () => {
+    const scenario = (padLength: number) => {
+      const r = repo();
+      r.put('pad.txt', 'p'.repeat(padLength)); r.put('big.txt', text(300_000, 'big'));
+      const base = r.commit('base');
+      r.put('big.txt', `${text(300_000, 'big')}changed\n`);
+      return code(r, base, r.commit('head'), ['pad.txt']);
+    };
+    const error = await scenario(1_100_000).catch((caught: Error) => caught);
+    const overBy = Number(/required part is (\d+) bytes/.exec((error as Error).message)![1]) - 1024 * 1024;
+    const result = await scenario(1_100_000 - overBy);
+    expect(Buffer.byteLength(result.text, 'utf8')).toBe(1024 * 1024);
+    expect(statusOf(result.coverage)).toEqual({ 'big.txt': 'diff-only' });
+    expect(result.text).not.toContain('===== wider diff context');
+  });
+
+  test('marks a changed file whose base and head exceed the limit diff-only instead of failing', async () => {
+    const r = repo();
+    r.put('big.txt', text(1_150_000, 'big'));
+    const base = r.commit('base');
+    r.put('big.txt', `${text(1_150_000, 'big')}appended line\n`);
+    const head = r.commit('head');
+    const result = await code(r, base, head);
+    expect(statusOf(result.coverage)).toEqual({ 'big.txt': 'diff-only' });
+    expect(result.text).toContain('===== wider diff context (-U40, diff-only file): big.txt (untrusted Git data) =====');
+    expect(result.text).toContain('+appended line');
+  });
+
+  test('skips a wider diff that exceeds the remaining budget without failing', async () => {
+    const r = repo();
+    const lines = Array.from({ length: 80 }, (_, i) => `${String(i).padStart(2, '0')}${'w'.repeat(13_000)}\n`);
+    r.put('wide.txt', lines.join(''));
+    const base = r.commit('base');
+    r.put('wide.txt', [...lines.slice(0, 40), 'replaced middle line\n', ...lines.slice(41)].join(''));
+    const head = r.commit('head');
+    const result = await code(r, base, head);
+    expect(statusOf(result.coverage)).toEqual({ 'wide.txt': 'diff-only' });
+    expect(result.text).toContain('+replaced middle line');
+    expect(result.text).not.toContain('===== wider diff context');
+  });
+
+  test('shows a large deletion as a header only and marks its old content diff-only', async () => {
+    const r = repo();
+    r.put('old.txt', text(1_150_000, 'old')); r.put('a.txt', 'a\n');
+    const base = r.commit('base');
+    r.run('rm', '-q', 'old.txt'); r.put('a.txt', 'b\n');
+    const head = r.commit('head');
+    const result = await code(r, base, head);
+    expect(result.coverage).toContainEqual({ path: 'old.txt', status: 'diff-only', role: 'deleted path' });
+    expect(result.text).toContain('diff --git old.txt old.txt\ndeleted file mode 100644\n');
+    expect(result.text).not.toContain('old xxxx');
+    expect(result.text).not.toContain('===== wider diff context');
+  });
+
+  test('includes a small deleted file once, outside the diff', async () => {
+    const r = repo();
+    r.put('gone.txt', 'DELETED-CONTENT-MARKER\n'); r.put('a.txt', 'a\n');
+    const base = r.commit('base');
+    r.run('rm', '-q', 'gone.txt'); r.put('a.txt', 'b\n');
+    const head = r.commit('head');
+    const result = await code(r, base, head);
+    expect(result.coverage).toContainEqual({ path: 'gone.txt', status: 'included', role: 'deleted path' });
+    expect(result.text.split('DELETED-CONTENT-MARKER').length - 1).toBe(1);
+  });
+
+  test('still rejects a binary blob that would only have been diff-only', async () => {
+    const r = repo(); r.put('data.bin', text(1_200_000, 'bin'));
+    const base = r.commit('base');
+    r.put('data.bin', Buffer.concat([Buffer.from(text(1_200_000, 'bin')), Buffer.from([0, 10])]));
+    const head = r.commit('head');
+    await expect(code(r, base, head)).rejects.toThrow('binary Git blob is not reviewable: data.bin');
+  });
+
+  test('refuses a blob too large to verify', async () => {
+    const r = repo(); r.put('huge.txt', text(8 * 1024 * 1024 + 100, 'huge'));
+    const base = r.commit('base');
+    r.put('huge.txt', `${text(8 * 1024 * 1024 + 100, 'huge')}tail\n`);
+    const head = r.commit('head');
+    await expect(code(r, base, head)).rejects.toThrow(`blob too large to verify: huge.txt (${8 * 1024 * 1024 + 100} bytes)`);
   });
 });
