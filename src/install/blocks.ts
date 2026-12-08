@@ -150,6 +150,9 @@ These background, stderr and exit-code instructions apply only to Antigravity's 
 
 For status=completed, take the marker and report from the completed response, then triage as
 above. Completed means a valid report was received; findings still need decisions.
+Coverage status diff-only means a changed file's full text did not fit the 1 MiB payload: the
+reviewer saw only its diff hunks, so checks needing the whole file are not-verified. The marker
+then ends with (diff-only: N); tell the human the review was partial for those files.
 For failed or needs-action, report the reason to the human without inventing a successful marker.
 No automatic paid retry: after timeout, abort, cancellation, disconnect or uncertain transport,
 the provider outcome may be indeterminate and billing may continue. Ask the human for an explicit
