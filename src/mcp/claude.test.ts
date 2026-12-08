@@ -200,6 +200,34 @@ describe('runClaudeReview', () => {
     await expect(run({ ...options, mode: 'diff', coverage }, { spawn })).resolves.toMatchObject({ report });
   });
 
+  it('lets a check cite a diff-only path but verifies it only with an included path of the required role', async () => {
+    const coverage = [
+      { path: 'src/big.ts', status: 'diff-only' as const, role: 'changed head blob' },
+      { path: 'src/small.ts', status: 'included' as const, role: 'changed head blob' },
+      { path: 'gone.ts', status: 'missing' as const, role: 'explicit context' },
+    ];
+    const report = (implementation: string) => `CHECK: constitution | not-verified | evidence: ["src/big.ts"]\nCHECK: implementation | ${implementation}\nCHECK: tests | not-verified | evidence: ["src/big.ts"]\nCHECK: reuse | not-verified | evidence: ["gone.ts"]\nCROSS-REVIEW-RESULT: 0 findings`;
+    const mixed = report('verified | evidence: ["src/big.ts","src/small.ts"]');
+    await expect(run({ ...options, mode: 'diff', coverage }, { spawn: fakeProcess(stream(init, success(mixed))).spawn })).resolves.toMatchObject({ report: mixed });
+    await expect(run({ ...options, mode: 'diff', coverage }, { spawn: fakeProcess(stream(init, success(report('verified | evidence: ["src/big.ts"]')))).spawn }))
+      .rejects.toMatchObject({ name: 'ClaudeReportValidationError', message: 'Claude report lacks included evidence for verified check: implementation.' });
+    await expect(run({ ...options, mode: 'diff', coverage }, { spawn: fakeProcess(stream(init, success(report('verified | evidence: ["src/small.ts","gone.ts"]')))).spawn }))
+      .rejects.toMatchObject({ name: 'ClaudeReportValidationError', message: 'Claude report lacks included evidence for verified check: implementation.' });
+    const diffOnlyRole = coverage.map((item) => item.path === 'src/small.ts' ? { ...item, role: 'project guidance' } : item);
+    await expect(run({ ...options, mode: 'diff', coverage: diffOnlyRole }, { spawn: fakeProcess(stream(init, success(mixed))).spawn }))
+      .rejects.toMatchObject({ name: 'ClaudeReportValidationError', message: 'Claude report lacks implementation evidence.' });
+  });
+
+  it('explains diff-only coverage only in the diff prompt', async () => {
+    const diff = fakeProcess(stream(init, success('CHECK: constitution | not-verified | evidence: []\nCHECK: implementation | not-verified | evidence: []\nCHECK: tests | not-verified | evidence: []\nCHECK: reuse | not-verified | evidence: []\nCROSS-REVIEW-RESULT: 0 findings')));
+    await run({ ...options, mode: 'diff' }, { spawn: diff.spawn });
+    const spec = fakeProcess(stream(init, success()));
+    await run({ ...options, mode: 'spec' }, { spawn: spec.spawn });
+    const promptOf = (spawn: typeof diff.spawn) => { const args = spawn.mock.calls[0]![1]; return args[args.indexOf('--system-prompt') + 1]!; };
+    expect(promptOf(diff.spawn)).toContain('Coverage status diff-only means the file\'s full text is not supplied');
+    expect(promptOf(spec.spawn)).not.toContain('diff-only');
+  });
+
   it('accepts every included role for a cited path that appears more than once in coverage', async () => {
     const coverage = [
       { path: 'constitution/constitution.md', status: 'included' as const, role: 'changed head blob' },

@@ -107,6 +107,10 @@ describe('successBody', () => {
   test('one finding keeps the plural noun: the marker does not agree the count', () => {
     expect(successBody({ ...base, findings: 1 })).toBe('codex/gpt-6.1-sol @ abc1234 (author: claude) — 1 findings: <f> fixed, <r> rejected');
   });
+  test('diff-only files are counted only when there are some', () => {
+    expect(successBody({ ...base, diffOnly: 0 })).toBe('codex/gpt-6.1-sol @ abc1234 (author: claude) — 2 findings: <f> fixed, <r> rejected');
+    expect(successBody({ ...base, diffOnly: 4 })).toBe('codex/gpt-6.1-sol @ abc1234 (author: claude) — 2 findings: <f> fixed, <r> rejected (diff-only: 4)');
+  });
   test('one fallback is named with its reason', () => {
     expect(successBody({
       reviewer: 'agy', model: 'gemini-4-argon', sha7: 'abc1234', author: 'claude', findings: 3,
