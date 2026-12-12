@@ -526,6 +526,12 @@ the probes ran on:
    dependency. Include `install` in a clean git repository without a `package.json`.
 9. Update the Claude plugin to the new version, as described in the Claude Code plugin section
    above.
+10. Publish the Action on GitHub Marketplace, and only after step 7: the Action installs the
+    version in its own `package.json` from npm, so a listing ahead of the registry points at a
+    version that does not install. On GitHub, draft a release on the tag `v<version>`, tick
+    "Publish this Action to the GitHub Marketplace", choose the category Code review, write the
+    release notes and publish. The first time only: the account needs two-factor authentication
+    and the accepted GitHub Marketplace Developer Agreement, or the tick box is disabled.
 
 ### Working on detent itself
 
