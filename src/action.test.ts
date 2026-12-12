@@ -21,6 +21,7 @@ describe('action.yml', () => {
     '--ignore-scripts',
     'npm i --prefix "$RUNNER_TEMP/detent"',
     'dist/cli.js" pr-review',
+    'icon: git-pull-request',
   ])('has %s', (needle) => {
     expect(text.includes(needle)).toBe(true);
   });

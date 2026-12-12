@@ -1,6 +1,11 @@
 name: detent pr-review
 description: AI review of a pull request by a configured pair of models. The code of the PR is not run.
 
+# The card on GitHub Marketplace. Icons come from Feather, the set GitHub supports.
+branding:
+  icon: git-pull-request
+  color: blue
+
 inputs:
   openai-api-key:
     description: Key for the openai provider.

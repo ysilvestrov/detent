@@ -5,6 +5,13 @@
 A self-contained set of skills and small tools for software development with AI coding agents:
 Claude Code, Codex and Google Antigravity. It also composes with [Superpowers](https://github.com/obra/superpowers).
 
+**Here for the GitHub Action?** It reviews every push of a pull request with a pair of models
+from your own provider key: one model finds problems, a mechanical gate drops every finding whose
+quote is not in the code, and a second model verifies the rest. The code of the PR is not
+installed or run. Copy [the example workflow](examples/pr-review.workflow.yml) and read
+[AI PR review in GitHub](#ai-pr-review-in-github); the rest of this README is about the skills
+and the CLI, which the Action does not need.
+
 Two roles run through the process:
 
 - **The owner** is the human the project belongs to. The owner sets the goal, answers the
@@ -25,7 +32,7 @@ The process grew out of a real project and rests on four ideas:
   request opens, the author's work is reviewed by an agent running a model from a different family
   (Anthropic, OpenAI or Google). A different CLI on the same model family doesn't count.
 
-## Release 1 (v0.3.0)
+## What's in it
 
 - **A constitution block** for `CLAUDE.md` and `AGENTS.md`: the spec as the single source of
   truth, classification after the probe, the one-way ratchet, claim → evidence, test quality, the
@@ -36,14 +43,11 @@ The process grew out of a real project and rests on four ideas:
   claim → evidence table; the format is in `spec-format.md` next to it), `detent-pr-slicing`,
   `detent-cross-review`, `detent-dev-cycle` (only when invoked explicitly, for projects without
   Superpowers).
-- **The `detent` CLI** with two commands, `install` and `cross-review`. Node ≥ 20, no runtime
-  dependencies.
+- **The `detent` CLI** with three commands, `install`, `cross-review` and `pr-review`. Node ≥ 20,
+  no runtime dependencies.
 - **A Claude Code plugin** over the same `skills/` directory, as a second way to get the skills
   into Claude Code.
-
-## Release 2 (v0.4.0)
-
-- **AI PR review in GitHub**: the `detent pr-review` command and a composite Action around it. See
+- **AI PR review in GitHub**: a composite Action around `detent pr-review`. See
   [AI PR review in GitHub](#ai-pr-review-in-github).
 
 Design documents live in `docs/specs/` and `docs/plans/`.
@@ -352,7 +356,8 @@ To use a pair other than the default, name it in `prReview`:
 1. Add the key of one provider as a repository secret.
 2. Copy [`examples/pr-review.workflow.yml`](examples/pr-review.workflow.yml) to
    `.github/workflows/` and replace `<SHA>` with the commit of the release tag. Pin the commit, not
-   the tag, because this action receives the key.
+   the tag, because this action receives the key. The snippet on the GitHub Marketplace page uses
+   the tag: replace it with the commit there too.
 
 The Action checks out the head of the PR, installs the package at the version in its own
 `package.json` into a separate folder with `--ignore-scripts`, and runs the command. The key is only
@@ -480,7 +485,8 @@ interface**: pin the exact version of the package if you import it.
 
 ## Known limits
 
-What release 1 has and has not proved, from the spec's claim → evidence table and probes:
+What the probes and the specs' claim → evidence tables have and have not proved, with the versions
+the probes ran on:
 
 - **Skill pickup**: Codex 0.166 and `agy` 1.4.12 see all four `detent-*` skills in
   `.agents/skills/` and each picks its own `--author` value (probed in WSL). Claude Code 2.1.316
