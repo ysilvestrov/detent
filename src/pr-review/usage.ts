@@ -145,7 +145,7 @@ export const PRICE_CHANGES: Record<string, readonly { from: string; price: Price
  * party came back at exactly this table's arithmetic, so the gpt-5.5 row is
  * ground truth and not a transcription of a web page.
  */
-export const PRICES_CHECKED_ON = '2026-11-23';
+export const PRICES_CHECKED_ON = '2026-12-13';
 
 /** The price of `model` at `now`: its last dated change that has begun, else its `PRICES` row. */
 export function priceAt(model: string, now: Date): Price | undefined {

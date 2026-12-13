@@ -136,7 +136,7 @@ describe('costUsd', () => {
 
   it('carries the date its prices were last checked', () => {
     expect(PRICES['gpt-5.5']).toEqual({ input: 5, cachedInput: 0.5, output: 30, flatUpTo: 272_000 });
-    expect(PRICES_CHECKED_ON).toBe('2026-11-23');
+    expect(PRICES_CHECKED_ON).toBe('2026-12-13');
   });
 });
 
