@@ -1,6 +1,6 @@
 ---
 name: detent-cross-review
-description: Use when a design spec is committed and about to go to the owner, or when the gate is green, the branch is rebased and a PR is about to be opened.
+description: Use when a design spec is committed and about to go to the owner, when the gate is green, the branch is rebased and a PR is about to be opened, or when the review in CI (detent pr-review) has posted findings on an open PR.
 ---
 
 # Cross-review: the reviewer is not the author
@@ -79,3 +79,32 @@ The report is not committed, so the table is the only trace of the review.
 - **3**: a nested run: you are inside a review yourself (`CROSS_REVIEW_ACTIVE=1`). Do not run the
   review from there; this is not a reviewer failure either.
 <!-- detent:run protocol end -->
+
+## The CI review loop: three reviews, then the human
+
+Applies to the reviews `detent pr-review` posts on an open PR, not to `cross-review`. Check each
+finding against the code: fix it, or reject it with a reason. After each review, add a line and a
+decision table to the PR description, in the `language` from `detent.json`; keep the line itself
+literal:
+
+`CI review <k> @ <sha7>: <n> new, <f> fixed, <r> rejected`
+
+`<sha7>` is the commit the review was made for; a review whose commit already has a line is handled,
+do not count it again. `k` grows with the first review and with each one that follows a push with
+fixes. A review after a bare rebase or a re-run repeats the previous `k`. A new session takes `k` from
+the last line.
+
+**Stop** when review 3 or a later one shows an open P0/P1 that you confirm against the current code,
+new or old. Check the old ones too: the review's notes do not tell whether a fix worked, and a
+finding fixed elsewhere can stay "carried from an earlier push". A finding you rejected with a reason
+or one that is already fixed does not stop you, and neither does a P2.
+
+When you stop, do not fix and do not push. Record the review in the PR description, with these
+findings as open. Show the human the findings by review, say what they have in common, recommend one
+option, and wait:
+
+1. **Back to the spec**: the approach is in doubt. Revise the spec through the full cycle; a PR of
+   the light path has no spec, so it starts the full cycle. If the work goes on in the same PR after
+   the spec is approved, add the line `CI review: count restarted` and count only the lines after
+   it. A new PR starts its own count.
+2. **Accept the findings**: list them in the PR description as known. The human merges.

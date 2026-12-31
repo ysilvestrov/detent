@@ -43,6 +43,9 @@ at the repository root; read their values there.
    `cross-review` and does not replace it; the rule of another family applies only to
    `cross-review`.
 <!-- detent:run constitution end -->
+   The CI review loop has a limit: if the third review of a PR, or a later one, still brings a P0/P1
+   finding you confirmed, stop and let the human choose. The protocol is in the
+   `detent-cross-review` skill.
 
 7. **Superpowers overrides** (apply only when Superpowers is installed). They name behaviour, not
    branch names inside those skills, because branch names change between releases. These
