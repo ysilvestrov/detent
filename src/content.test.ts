@@ -148,6 +148,18 @@ describe('cross-review skill', () => {
   test('the review in CI does not replace it', () => {
     expect(skill.includes('`detent pr-review` in CI does not replace this review')).toBe(true);
   });
+  test('the description names the review in CI as a process point', () => {
+    expect(frontmatter(skill).description!.endsWith('or when the review in CI (detent pr-review) has posted findings on an open PR.')).toBe(true);
+  });
+  test.each(['claude', 'agents'] as const)('the CI review loop stops at three reviews, rendered for %s', (target) => {
+    const flat = renderRunText(skill, target).replace(/\s+/g, ' ');
+    expect(flat.includes('## The CI review loop: three reviews, then the human')).toBe(true);
+    expect(flat.includes('`CI review <k> @ <sha7>: <n> new, <f> fixed, <r> rejected`')).toBe(true);
+    expect(flat.includes('**Stop** when review 3 or a later one shows an open P0/P1 that you confirm against the current code, new or old.')).toBe(true);
+    expect(flat.includes('When you stop, do not fix and do not push.')).toBe(true);
+    expect(flat.includes('1. **Back to the spec**')).toBe(true);
+    expect(flat.includes('2. **Accept the findings**')).toBe(true);
+  });
 });
 
 describe('dev-cycle skill', () => {
@@ -191,6 +203,9 @@ describe('constitution', () => {
   });
   test('rule 6: the review in CI complements cross-review, the family rule is for cross-review only', () => {
     expect(flat.includes('The review in CI (`detent pr-review`) complements `cross-review` and does not replace it; the rule of another family applies only to `cross-review`.')).toBe(true);
+  });
+  test.each(['claude', 'agents'] as const)('rule 6: the CI review loop has a limit, rendered for %s', (target) => {
+    expect(renderRunText(text, target).replace(/\s+/g, ' ').includes('The CI review loop has a limit: if the third review of a PR, or a later one, still brings a P0/P1 finding you confirmed, stop and let the human choose. The protocol is in the `detent-cross-review` skill.')).toBe(true);
   });
   test('does not name the bounded branch', () => {
     expect(text.includes('bounded')).toBe(false);
