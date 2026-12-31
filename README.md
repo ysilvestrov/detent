@@ -307,6 +307,11 @@ rest. It complements `cross-review` and does not replace it: `cross-review` is o
 PR by a model of another family, while this is a configured pair of models that sees every push, the
 fixes after `cross-review` included. The rule of another family does not apply here.
 
+The loop of fixes and reviews has a limit in the rules, not in the code: if the third review of a PR,
+or a later one, still brings a P0/P1 finding the agent confirmed, the agent stops and you choose
+between going back to the spec and accepting the findings. The protocol is in the
+`detent-cross-review` skill.
+
 Data from one project, warsaw-beer-bot, where this review came from: on 23 of 51 PRs the author
 fixed findings of the CI review in code that had already been through `cross-review`, 58 findings in
 all, on five PRs after a verdict of 0 findings. It cost about $0.34 per PR with `cross-review`. Your
